@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
 /**
  * Generate SKILL.md files from .tmpl templates.
  *
@@ -9,1170 +9,1094 @@
  * Used by skill:check and CI freshness checks.
  */
 
-import { COMMAND_DESCRIPTIONS } from '../browse/src/commands';
-import { SNAPSHOT_FLAGS } from '../browse/src/snapshot';
+import { discoverTemplates, discoverSectionTemplates, includesSkill, AUTOPLAN_SIBLING_METHODOLOGIES, PREFIXED_SKILLS } from './discover-skills';
+import { externalSkillName, extractNameAndDescription } from './external-skill-names';
+export { extractNameAndDescription } from './external-skill-names';
+import { generateLlmsTxt } from './gen-llms-txt';
+import { generateAgentsDigest, DIGEST_RELPATH, DIGEST_BYTE_BUDGET } from './gen-agents-digest';
+import { DOCTOR_COMPONENTS_RELPATH } from './gen-doctor-components';
+import { renderDoctorComponentsSh } from '../lib/doctor-components';
+import { DEFAULT_DOC_REL_PATH as CONTEXT_BILL_RELPATH, generateContextBillDoc } from '../lib/context-bill';
+import { generateDesignChecklistMd } from './resolvers/design-checklist';
+import { DOM_DUMP_SCRIPT, DOM_DUMP_FILE } from '../lib/dom-dump-script';
 import * as fs from 'fs';
 import * as path from 'path';
+import type { Host, TemplateContext } from './resolvers/types';
+import { HOST_PATHS } from './resolvers/types';
+import { RESOLVERS } from './resolvers/index';
+import { applySectionGuards, rewriteCarvedSectionRefs, SKILL_BYTE_CEILING, usesLazySections } from './resolvers/sections';
+import { ModuleError, excludedSkillDirs, selectModules } from './modules';
+import type { ModuleFilter } from './resolvers/types';
+import { insertRuntimePreludes, PRELUDE_BYTE_BUDGET } from './resolvers/runtime-root';
+import { generateFullPreambleReference, generateSharedPreambleFile, hoistsPreamble, isLeanPreamble, SHARED_PREAMBLE_FILE } from './resolvers/preamble-hoist';
+import { FULL_PREAMBLE_REFERENCE_PATH, HOT_PATH_GEMINI_OVERLAY_MAX_BYTES, HOT_PATH_PREAMBLE_MAX_BYTES, shouldAppendHotPathOverlay } from './resolvers/preamble/generate-hot-path-stub';
+import { OPT_IN_MANIFEST_FILE, renderOptInManifestJson } from '../lib/skill-packs';
+import { addLoadGrant } from './resolvers/load-injection';
+import { extractVoiceTriggers } from './resolvers/voice-triggers';
+import { boundarySentence, cutWords, frontmatterList, hasBoundaryClause, triggerList, triggerSentence, withTriggerLead } from '../lib/skill-triggers';
+import { ALL_HOST_NAMES, resolveHostArg, getHostConfig } from '../hosts/index';
+import type { HostConfig } from './host-config';
 
 const ROOT = path.resolve(import.meta.dir, '..');
-const DRY_RUN = process.argv.includes('--dry-run');
+import { ALL_MODEL_NAMES, resolveModel, type Model } from './models';
+import { resolveStateRoot } from '../lib/state-root';
+import { mkdirpSync } from '../lib/fs-utils';
 
-// ─── Template Context ───────────────────────────────────────
+type HostArg = Host | 'all';
 
-interface TemplateContext {
-  skillName: string;
-  tmplPath: string;
+/** Internal render settings. Inputs always come from ROOT; output routing and
+ * content links are separate so checks can render canonical bytes into scratch. */
+export interface GenerationOptions {
+  host?: HostArg;
+  dryRun?: boolean;
+  outputRoot?: string;
+  contentLinkRoot?: string | null;
+  /** Install-context render contract: absolute install root this render serves. */
+  installRoot?: string | null;
+  /** Skills this install leaves unregistered (gstack-config disabled_skills); the router omits them. */
+  disabledSkills?: string[];
+  model?: Model | null;
+  /** True when --model came from an implicit setup fallback rather than a user pin. */
+  implicitModel?: boolean;
+  catalogMode?: 'trim' | 'full';
+  explainLevel?: 'default' | 'terse';
+  respectDetection?: boolean;
+  /** A detection result the caller already read; wins over respectDetection so one read serves identity and render. */
+  gbrainDetected?: boolean;
+  log?: (message: string) => void;
+  planMode?: boolean;
+  operationalLearnings?: boolean;
+  /** Module loadout (scripts/modules.ts selectModules); null/undefined = `full`. */
+  modules?: ModuleFilter | null;
+  /** Explicit --link-root path (final serving root for swap-in renders, never a scratch --out-dir). */
+  explicitLinkRoot?: string | null;
 }
 
-// ─── Placeholder Resolvers ──────────────────────────────────
+interface RenderOptions {
+  outputRoot: string;
+  contentLinkRoot: string | null;
+  explicitLinkRoot: string | null;
+  installRoot: string | null;
+  disabledSkills: string[];
+  model: Model | null;
+  implicitModel: boolean;
+  catalogMode: 'trim' | 'full';
+  explainLevel: 'default' | 'terse';
+  gbrainDetected: boolean;
+  planMode: boolean;
+  operationalLearnings: boolean;
+  modules: ModuleFilter | null;
+  forceInlineSections?: boolean;
+}
 
-function generateCommandReference(_ctx: TemplateContext): string {
-  // Group commands by category
-  const groups = new Map<string, Array<{ command: string; description: string; usage?: string }>>();
-  for (const [cmd, meta] of Object.entries(COMMAND_DESCRIPTIONS)) {
-    const list = groups.get(meta.category) || [];
-    list.push({ command: cmd, description: meta.description, usage: meta.usage });
-    groups.set(meta.category, list);
+export interface GeneratedArtifact {
+  relativePath: string;
+  kind: 'skill' | 'section' | 'preamble' | 'metadata' | 'openclaw' | 'index' | 'digest' | 'doctor-components' | 'context-bill' | 'asset';
+  host?: Host;
+}
+
+export interface GenerationDiagnostic {
+  kind: 'stale' | 'error' | 'warning' | 'skipped';
+  message: string;
+  host?: Host;
+  relativePath?: string;
+}
+
+export interface GenerationResult {
+  exitCode: 0 | 1;
+  artifacts: GeneratedArtifact[];
+  diagnostics: GenerationDiagnostic[];
+}
+
+/** Canonical generation never reads local detection state unless opted in. */
+export function loadGbrainOverride(respectDetection: boolean): boolean {
+  if (!respectDetection) return false;
+  const stateDir = resolveStateRoot();
+  try {
+    const json = JSON.parse(fs.readFileSync(path.join(stateDir, 'gbrain-detection.json'), 'utf-8'));
+    // Slow, remote, locked and briefly unreachable engines are still usable (#1964/#2051/#2456, A2).
+    return ['ok', 'timeout', 'db-unreachable', 'thin-client', 'engine-locked'].includes(json.gbrain_local_status ?? '');
+  } catch {
+    return false;
   }
+}
 
-  // Category display order
-  const categoryOrder = [
-    'Navigation', 'Reading', 'Interaction', 'Inspection',
-    'Visual', 'Snapshot', 'Meta', 'Tabs', 'Server',
-  ];
+function effectiveSuppressedResolvers(hostConfig: HostConfig, options: RenderOptions): Set<string> {
+  let list = hostConfig.suppressedResolvers || [];
+  if (options.gbrainDetected) {
+    list = list.filter(r => r !== 'GBRAIN_CONTEXT_LOAD' && r !== 'GBRAIN_SAVE_RESULTS');
+  }
+  return new Set(list);
+}
 
-  const sections: string[] = [];
-  for (const category of categoryOrder) {
-    const commands = groups.get(category);
-    if (!commands || commands.length === 0) continue;
+/** Parse CLI settings only when executing, never when imported by tests/checks. */
+function parseGenerationArgs(args: string[]): GenerationOptions {
+  const value = (flag: string): string | undefined => {
+    const index = args.findIndex(arg => arg === flag || arg.startsWith(`${flag}=`));
+    if (index < 0) return undefined;
+    const arg = args[index];
+    const result = arg.startsWith(`${flag}=`) ? arg.slice(flag.length + 1) : args[index + 1];
+    if (!result || result.startsWith('--')) throw new Error(`${flag} requires a value`);
+    return result;
+  };
+  const hostValue = value('--host') ?? 'claude';
+  const host = hostValue === 'all' ? 'all' : resolveHostArg(hostValue) as Host;
+  const modelValue = value('--model');
+  const model = modelValue === undefined ? null : resolveModel(modelValue);
+  if (modelValue !== undefined && !model) {
+    throw new Error(`Unknown model: ${modelValue}. Use ${ALL_MODEL_NAMES.join(', ')}, or a family variant (e.g., claude-opus-5-5, gpt-6.3-astra, o3).`);
+  }
+  const catalogMode = value('--catalog-mode') ?? 'trim';
+  if (catalogMode !== 'trim' && catalogMode !== 'full') {
+    throw new Error(`Unknown catalog mode: ${catalogMode}. Use 'trim' (default) or 'full'.`);
+  }
+  const explainLevel = value('--explain-level') ?? 'default';
+  if (explainLevel !== 'default' && explainLevel !== 'terse') {
+    throw new Error(`Unknown explain level: ${explainLevel}. Use 'default' or 'terse'.`);
+  }
+  const planModeValue = value('--plan-mode');
+  if (planModeValue !== undefined && planModeValue !== 'on' && planModeValue !== 'off') {
+    throw new Error(`Unknown plan mode: ${planModeValue}. Use 'on' or 'off'.`);
+  }
+  const planMode = planModeValue === 'off' ? false : true;
+  const opLearnValue = value('--operational-learnings');
+  if (opLearnValue !== undefined && opLearnValue !== 'on' && opLearnValue !== 'off') {
+    throw new Error(`Unknown operational learnings mode: ${opLearnValue}. Use 'on' or 'off'.`);
+  }
+  const operationalLearnings = opLearnValue === 'off' ? false : true;
+  const outDir = value('--out-dir');
+  const linkRoot = value('--link-root');
+  const disabledValue = value('--disabled-skills');
+  const disabledSkills = (disabledValue ?? '').split(/[\s,]+/).filter(Boolean);
+  const badDisabled = disabledSkills.find(n => !/^\/?[a-z0-9-]+$/.test(n));
+  if (badDisabled) throw new Error(`--disabled-skills takes skill names (got ${JSON.stringify(badDisabled)})`);
+  const modules = selectModules({ loadout: value('--loadout'), modules: value('--modules') });
+  if (modules && (outDir === undefined || path.resolve(outDir) === ROOT)) {
+    throw new ModuleError('MODULE_SPEC_INVALID', `--${value('--modules') === undefined ? 'loadout' : 'modules'} with a non-default loadout needs an --out-dir outside the checkout root; the committed tree is always the default lean render`, 'bin/gstack-modules render --host <host> --modules <spec> --out-dir <dir>');
+  }
+  const installRoot = value('--install-root');
+  if (installRoot !== undefined && !INSTALL_ROOT_PATTERN.test(installRoot)) {
+    throw new Error(`--install-root must be an absolute path of letters, digits and . _ - + @ / (got ${JSON.stringify(installRoot)})`);
+  }
+  // Swap-in callers use --link-root for the FINAL serving path (#2692).
+  // Direct --out-dir callers retain their existing links into the render.
+  return {
+    host, model, implicitModel: args.includes('--implicit-model'), catalogMode, explainLevel, planMode, operationalLearnings,
+    dryRun: args.includes('--dry-run'),
+    respectDetection: args.includes('--respect-detection'),
+    outputRoot: outDir === undefined ? ROOT : path.resolve(outDir),
+    contentLinkRoot: linkRoot !== undefined ? path.resolve(linkRoot)
+      : outDir !== undefined ? path.resolve(outDir) : null,
+    explicitLinkRoot: linkRoot !== undefined ? path.resolve(linkRoot) : null,
+    installRoot: installRoot ?? null,
+    disabledSkills,
+    modules,
+  };
+}
 
-    // Sort alphabetically within category
-    commands.sort((a, b) => a.command.localeCompare(b.command));
+/** A section file is left out when its skill or its manifest entry is excluded. */
+function excludesSection(filter: ModuleFilter | null, skillDir: string, tmpl: string): boolean {
+  if (!filter) return false;
+  if (filter.excluded.has(`skill:${skillDir}`)) return true;
+  const file = path.basename(tmpl).replace(/\.tmpl$/, '');
+  const manifest = path.join(ROOT, skillDir, 'sections', 'manifest.json');
+  if (!fs.existsSync(manifest)) return false;
+  const entry = (JSON.parse(fs.readFileSync(manifest, 'utf-8')).sections ?? []).find((s: { file: string }) => s.file === file);
+  return entry ? filter.excluded.has(`section:${skillDir}/${entry.id}`) : false;
+}
 
-    sections.push(`### ${category}`);
-    sections.push('| Command | Description |');
-    sections.push('|---------|-------------|');
-    for (const cmd of commands) {
-      const display = cmd.usage ? `\`${cmd.usage}\`` : `\`${cmd.command}\``;
-      sections.push(`| ${display} | ${cmd.description} |`);
+/** Install roots are spliced into shell lines unquoted, so only plain absolute paths. */
+const INSTALL_ROOT_PATTERN = /^\/[A-Za-z0-9_.@+\/-]*$/;
+
+/** Strip trailing forward/back slashes; return null for empty or bare filesystem/drive roots. */
+function normalizeInstallRoot(installRoot: string | null | undefined): string | null {
+  if (!installRoot) return null;
+  const trimmed = installRoot.replace(/[\\/]+$/, '');
+  if (!trimmed || /^[A-Za-z]:$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Install-context render contract (docs/ADDING_A_HOST.md): a per-install render
+ * names its own install root instead of the host's default global root. Null
+ * keeps the committed bytes.
+ */
+function rewriteInstallRoot(content: string, hostConfig: HostConfig, installRoot: string | null): string {
+  const root = normalizeInstallRoot(installRoot);
+  if (!root) return content;
+  const defaults = hostConfig.usesEnvVars
+    ? [
+        `\${HOME}/${hostConfig.globalRoot}`,
+        `$HOME/${hostConfig.globalRoot}`,
+        `~/${hostConfig.globalRoot}`,
+        '${HOME}/.claude/skills/gstack',
+        '$HOME/.claude/skills/gstack',
+      ]
+    : ['${HOME}/.claude/skills/gstack', '$HOME/.claude/skills/gstack', '~/.claude/skills/gstack'];
+  return defaults.reduce((text, from) => text.split(from).join(root), content);
+}
+
+/**
+ * C8 (#3018): the router names every skill, so it routed to skills the user
+ * disabled (it also said "When in doubt, invoke the skill" until v1.91.31). A per-install render that
+ * knows its disabled skills drops their routing rules (keeping the other side
+ * of an "A or B" rule) and says which skills are off. The router itself and
+ * the way back (gstack-upgrade) can never be disabled.
+ */
+function omitDisabledSkills(content: string, disabled: string[]): string {
+  const off = new Set(disabled.map(n => n.replace(/^\//, '')).filter(n => n !== 'gstack' && n !== 'gstack-upgrade').map(n => n.replace(/^gstack-/, '')));
+  if (off.size === 0) return content;
+  const isOff = (ref: string) => off.has(ref.replace(/^`\/(?:gstack-)?|`$/g, ''));
+  const routed = content.split('\n').flatMap(line => {
+    const m = line.match(/^(- .*→ invoke )(`\/[a-z0-9-]+`(?: or `\/[a-z0-9-]+`)*)(.*)$/);
+    if (!m) return [line];
+    const kept = m[2].split(' or ').filter(ref => !isOff(ref));
+    return kept.length ? [`${m[1]}${kept.join(' or ')}${m[3]}`] : [];
+  }).join('\n');
+  const names = [...off].map(n => `\`/${n}\``).join(', ');
+  return routed.replace('\n## Route first\n', `\n## Route first\n\nDisabled on this install (never invoke or suggest them): ${names}.\n`);
+}
+
+/** Repoint Claude section links (and full-preamble reference links when stripped under an explicit --link-root), retaining global bin/browse/doc paths. */
+function rewriteSectionBase(
+  content: string,
+  linkRoot: string | null,
+  preambleRefLinkRoot: string | null = null,
+): string {
+  let out = content;
+  if (linkRoot) {
+    // Callback replacement preserves literal $ sequences in configured paths.
+    out = out.replace(
+      /~\/\.claude\/skills\/gstack\/([^\s)`"'*]+\/sections\/)/g,
+      (_m, p1: string) => `${linkRoot}/${p1}`,
+    );
+  }
+  if (preambleRefLinkRoot) {
+    out = out.replace(
+      /~\/\.claude\/skills\/gstack\/(references\/preamble-full\.md)/g,
+      (_m, p1: string) => `${preambleRefLinkRoot}/${p1}`,
+    );
+  }
+  return out;
+}
+
+// HostPaths, HOST_PATHS, and TemplateContext imported from ./resolvers/types (line 7-8)
+// Design constants (AI_SLOP_BLACKLIST, OPENAI_HARD_REJECTIONS, OPENAI_LITMUS_CHECKS)
+// live in ./resolvers/constants and are consumed by resolvers directly.
+
+// ─── External Host Helpers ───────────────────────────────────
+
+// ─── Voice Trigger Processing ────────────────────────────────
+
+/**
+ * Preprocess voice triggers: fold voice-triggers YAML field into description,
+ * then strip the field from frontmatter. Must run BEFORE transformFrontmatter
+ * and extractNameAndDescription so all hosts see the updated description.
+ */
+function processVoiceTriggers(content: string): string {
+  const triggers = extractVoiceTriggers(content);
+  if (triggers.length === 0) return content;
+
+  // Strip voice-triggers block from frontmatter
+  content = content.replace(/^voice-triggers:\n(?:\s+-\s+"[^"]*"\n?)*/m, '');
+
+  // Get current description (after stripping voice-triggers, so it's clean)
+  const { description } = extractNameAndDescription(content);
+  if (!description) return content;
+
+  // Build new description with voice triggers appended
+  const voiceLine = `Voice triggers (speech-to-text aliases): ${triggers.map(t => `"${t}"`).join(', ')}.`;
+  const newDescription = description + '\n' + voiceLine;
+
+  // Replace old indented description with new in frontmatter
+  const oldIndented = description.split('\n').map(l => `  ${l}`).join('\n');
+  const newIndented = newDescription.split('\n').map(l => `  ${l}`).join('\n');
+  content = content.replace(oldIndented, newIndented);
+
+  return content;
+}
+
+// Export for testing
+export { extractVoiceTriggers, processVoiceTriggers };
+
+// ─── Catalog Trim (v1.45.0.0 T4) ─────────────────────────────
+//
+// Frontmatter `description:` blocks today pack: a one-line outcome, "Use when
+// asked to..." voice triggers, "Proactively..." routing guidance, and a
+// "(gstack)" tag. This pile is the always-loaded catalog surface — every
+// session pays for the full text. The catalog trim splits the description
+// into a one-line catalog entry (lead sentence + a short when-to-use clause +
+// "(gstack)") that stays in the frontmatter and drops the rest of the
+// routing/voice prose. The clause is built by lib/skill-triggers.ts: the
+// skill's `triggers:` list ("Use for: a, b."), else its "Use when" sentence. Without it the listing says what a skill is but not when to load
+// it, and Opus 5.5 skipped /review on "review my changes" (GSTA-558). The body
+// is not a home for routing text: Claude Code loads a skill body only after
+// the skill is invoked. Voice triggers live on in the root router's routing
+// block ({{VOICE_TRIGGER_ROUTING}}).
+//
+// Opt-out: `--catalog-mode=full` keeps v1.44 behavior (no trim, full
+// description in frontmatter). Use when debugging routing regressions or
+// when shipping skills to hosts that depend on the legacy fat catalog.
+
+export interface CatalogParts {
+  lead: string;            // First sentence — kept in catalog
+  routingProse: string;    // "Use when asked to...", "Proactively..." paragraphs
+  voiceLine: string | null; // "Voice triggers (speech-to-text aliases): ..." line if present
+  hasGstackTag: boolean;
+}
+
+export function splitCatalogDescription(description: string): CatalogParts {
+  // Voice triggers line (folded in by processVoiceTriggers earlier)
+  const voiceMatch = description.match(/Voice triggers \(speech-to-text aliases\):[^\n]+/);
+  const voiceLine = voiceMatch ? voiceMatch[0] : null;
+  let working = voiceLine ? description.replace(voiceLine, '').trim() : description.trim();
+
+  const hasGstackTag = /\(gstack\)/.test(working);
+  if (hasGstackTag) working = working.replace(/\(gstack\)/, '').trim();
+
+  // Lead = first sentence, ending at the first `.`/`!`/`?` that is followed by
+  // whitespace or end-of-text. Terminator chars NOT followed by whitespace/end
+  // (embedded periods in "TODOS.md", URLs, "v1.45.0.0") are consumed by the
+  // second alternative `[.!?](?!\s|$)` and do NOT end the sentence. The two
+  // alternatives are disjoint character classes, so there is no ambiguity and
+  // no catastrophic-backtracking risk. If no terminator-followed-by-boundary
+  // exists at all, we fall back to a 20-word cut below.
+  // First normalize to single-line for sentence detection, then back out.
+  const collapsed = working.replace(/\s+/g, ' ').trim();
+  const sentenceMatch = collapsed.match(/^((?:[^.!?]|[.!?](?!\s|$))*[.!?])(?:\s|$)/);
+  // sentenceLead is the FULL first sentence (no truncation). We compute routing
+  // from this position, then optionally truncate the displayed lead afterwards.
+  // Truncating first then computing routing was the v1.45.0.0 bug — when the
+  // first sentence exceeded 200 chars, the routing extraction would lose the
+  // entire tail of the description (design-consultation's "Use when..."
+  // routing prose silently dropped).
+  const sentenceLead = sentenceMatch ? sentenceMatch[1].trim() : collapsed.split(/\s/).slice(0, 20).join(' ');
+
+  // Routing prose: everything AFTER the first sentence boundary in the collapsed view.
+  const leadInCollapsed = collapsed.indexOf(sentenceLead);
+  const routingCollapsed = leadInCollapsed >= 0
+    ? collapsed.slice(leadInCollapsed + sentenceLead.length).trim()
+    : '';
+
+  // Now produce the displayed lead — truncated if too long. The original
+  // sentenceLead is preserved for routing extraction below.
+  let lead = sentenceLead;
+  if (lead.length > 200) {
+    const trunc = lead.slice(0, 197);
+    const lastSpace = trunc.lastIndexOf(' ');
+    lead = (lastSpace > 60 ? trunc.slice(0, lastSpace) : trunc) + '...';
+  }
+  // Restore line breaks for routing prose by mapping back to original layout.
+  // Use original whitespace structure where possible; fall back to collapsed.
+  // Anchor recovery on sentenceLead (the untruncated first sentence) — not
+  // `lead` (which may have a "..." suffix and won't substring-match `working`).
+  let routingProse = routingCollapsed;
+  const collapsedLeadIdx = working.replace(/\s+/g, ' ').indexOf(sentenceLead);
+  if (collapsedLeadIdx >= 0) {
+    let consumed = 0;
+    let cut = 0;
+    for (let i = 0; i < working.length && consumed < collapsedLeadIdx + sentenceLead.length; i++) {
+      if (/\s/.test(working[i])) {
+        if (i === 0 || /\s/.test(working[i - 1])) continue;
+        consumed += 1;
+      } else {
+        consumed += 1;
+      }
+      cut = i + 1;
     }
-    sections.push('');
+    const tail = working.slice(cut).trim();
+    if (tail.length > 0) routingProse = tail;
   }
 
-  return sections.join('\n').trimEnd();
+  return { lead, routingProse, voiceLine, hasGstackTag };
 }
 
-function generateSnapshotFlags(_ctx: TemplateContext): string {
-  const lines: string[] = [
-    'The snapshot is your primary tool for understanding and interacting with pages.',
-    '',
-    '```',
-  ];
+/** The when-to-use clause gets at most this many chars, and the whole trimmed description at most CATALOG_DESCRIPTION_MAX (test/catalog-budget.test.ts caps description at 160 chars and name + description at 260 bytes). */
+const CATALOG_WHEN_MAX = 64;
+const CATALOG_DESCRIPTION_MAX = 160;
 
-  for (const flag of SNAPSHOT_FLAGS) {
-    const label = flag.valueHint ? `${flag.short} ${flag.valueHint}` : flag.short;
-    lines.push(`${label.padEnd(10)}${flag.long.padEnd(24)}${flag.description}`);
+/** Build the catalog-trimmed `description:` block: the lead, a short scope/negative-trigger boundary when it fits without starving triggers, then the when-to-use clause. */
+export function buildTrimmedDescription(parts: CatalogParts, triggers: string[] = []): string {
+  const originalLead = parts.lead.trim();
+  let lead = originalLead;
+  const suffix = parts.hasGstackTag ? ' (gstack)' : '';
+  const sentence = triggerSentence(`${originalLead} ${parts.routingProse}`);
+  const extraTriggerSentence = sentence && sentence !== originalLead ? sentence : '';
+  if (!hasBoundaryClause(lead)) {
+    const boundary = boundarySentence(parts.routingProse);
+    if (boundary && boundary !== lead) {
+      const combined = `${lead} ${boundary}`;
+      const firstTrigger = triggers.length ? triggerList(triggers.slice(0, 1), CATALOG_WHEN_MAX) : '';
+      const minWhenRoom = firstTrigger ? Math.max(20, firstTrigger.length) : (extraTriggerSentence ? 20 : 0);
+      const rem = CATALOG_DESCRIPTION_MAX - combined.length - suffix.length - (minWhenRoom > 0 ? 1 : 0);
+      if (rem >= minWhenRoom) lead = combined;
+    }
+  }
+  const room = Math.min(CATALOG_WHEN_MAX, CATALOG_DESCRIPTION_MAX - lead.length - suffix.length - 1);
+  const when = room < 20 ? '' : triggerList(triggers, room) || (extraTriggerSentence ? cutWords(extraTriggerSentence, room) : '');
+  return when ? `${lead} ${when}${suffix}` : `${lead}${suffix}`;
+}
+
+/**
+ * Render a string as a YAML inline scalar value (the text after `key: `),
+ * quoting only when a plain scalar would be invalid or ambiguous.
+ *
+ * The bug this guards (#1778): a description like "Ship workflow: detect..."
+ * emitted as a plain scalar has an interior ": " that a strict YAML parser
+ * (Codex/OpenAI skill loading) reads as a nested mapping and rejects with
+ * "mapping values are not allowed in this context". When quoting is needed we
+ * fall back to JSON.stringify, which produces a double-quoted scalar that YAML
+ * accepts verbatim (YAML is a superset of JSON for flow scalars). Strings that
+ * are already valid plain scalars pass through unchanged to keep regen diffs small.
+ */
+export function toYamlInlineScalar(s: string): string {
+  const needsQuote =
+    s.length === 0 ||
+    s !== s.trim() ||                       // leading/trailing whitespace
+    /:(\s|$)/.test(s) ||                    // "foo: bar" / trailing colon → mapping ambiguity
+    /\s#/.test(s) ||                        // " #" → inline comment
+    /\.\.\./.test(s) ||                     // "..." → document-end marker; strict parsers reject mid-scalar (catalog-trim truncation appends it)
+    /^[\s>|&*!%@`"'#,\[\]{}?-]/.test(s);    // leading YAML indicator char
+  return needsQuote ? JSON.stringify(s) : s;
+}
+
+/**
+ * Apply catalog trim to a SKILL.md body:
+ *  - shorten frontmatter `description:` to lead + (gstack)
+ *
+ * Returns the rewritten content plus the extracted parts.
+ */
+export function applyCatalogTrim(content: string, skillName: string): { content: string; parts: CatalogParts } | null {
+  // Locate description block in frontmatter
+  if (!content.startsWith('---\n')) return null;
+  const fmEnd = content.indexOf('\n---', 4);
+  if (fmEnd === -1) return null;
+  const frontmatter = content.slice(4, fmEnd);
+
+  // Match `description: |` block + indented body lines
+  const descMatch = frontmatter.match(/^description:\s*\|?\s*\n((?:\s{2,}.*(?:\n|$))+)/m)
+                    || frontmatter.match(/^description:\s+(.+)$/m);
+  if (!descMatch) return null;
+
+  // Extract full description text
+  let descText: string;
+  if (descMatch[0].startsWith('description: |') || /^description:\s*\|/.test(descMatch[0])) {
+    descText = descMatch[1].split('\n').map(l => l.replace(/^\s{2}/, '')).join('\n').trim();
+  } else {
+    descText = descMatch[1].trim();
   }
 
-  lines.push('```');
-  lines.push('');
-  lines.push('All flags can be combined freely. `-o` only applies when `-a` is also used.');
-  lines.push('Example: `$B snapshot -i -a -C -o /tmp/annotated.png`');
-  lines.push('');
-  lines.push('**Ref numbering:** @e refs are assigned sequentially (@e1, @e2, ...) in tree order.');
-  lines.push('@c refs from `-C` are numbered separately (@c1, @c2, ...).');
-  lines.push('');
-  lines.push('After snapshot, use @refs as selectors in any command:');
-  lines.push('```bash');
-  lines.push('$B click @e3       $B fill @e4 "value"     $B hover @e1');
-  lines.push('$B html @e2        $B css @e5 "color"      $B attrs @e6');
-  lines.push('$B click @c1       # cursor-interactive ref (from -C)');
-  lines.push('```');
-  lines.push('');
-  lines.push('**Output format:** indented accessibility tree with @ref IDs, one element per line.');
-  lines.push('```');
-  lines.push('  @e1 [heading] "Welcome" [level=1]');
-  lines.push('  @e2 [textbox] "Email"');
-  lines.push('  @e3 [button] "Submit"');
-  lines.push('```');
-  lines.push('');
-  lines.push('Refs are invalidated on navigation — run `snapshot` again after `goto`.');
+  // Skip skills with very short descriptions (already trimmed or no routing prose).
+  // Below ~120 chars, splitting adds no value.
+  if (descText.length < 120) return null;
 
-  return lines.join('\n');
+  const parts = splitCatalogDescription(descText);
+  // If lead + (gstack) is already most of the text, no trim needed.
+  if (buildTrimmedDescription({ ...parts, routingProse: '' }).length >= descText.length - 20) return null;
+  const newDesc = buildTrimmedDescription(parts, frontmatterList(content, 'triggers'));
+
+  // Replace description in frontmatter — keep trailing newline so the next
+  // YAML field doesn't collide on the same line as the description value.
+  // Quote the value when it would be an invalid YAML plain scalar (the common
+  // case: an interior ": " like "Ship workflow: detect..." which a strict YAML
+  // parser reads as a nested mapping and rejects — #1778). toYamlInlineScalar
+  // only quotes when needed, so descriptions without special chars stay plain.
+  // Function replacer (not a string) so a `$` in the description — e.g. a future
+  // skill referencing `$B`/`$D` — can't be interpreted as a `$&`/`$1` replacement
+  // pattern and silently corrupt the frontmatter.
+  const newDescLine = `description: ${toYamlInlineScalar(newDesc)}\n`;
+  const newFrontmatter = frontmatter.replace(descMatch[0], () => newDescLine);
+  const newContent = '---\n' + newFrontmatter + content.slice(fmEnd);
+
+  return { content: newContent, parts };
 }
 
-function generatePreamble(ctx: TemplateContext): string {
-  return `## Preamble (run first)
+const OPENAI_SHORT_DESCRIPTION_LIMIT = 120;
 
-\`\`\`bash
-_UPD=$(~/.claude/skills/gstack/bin/gstack-update-check 2>/dev/null || .claude/skills/gstack/bin/gstack-update-check 2>/dev/null || true)
-[ -n "$_UPD" ] && echo "$_UPD" || true
-mkdir -p ~/.gstack/sessions
-touch ~/.gstack/sessions/"$PPID"
-_SESSIONS=$(find ~/.gstack/sessions -mmin -120 -type f 2>/dev/null | wc -l | tr -d ' ')
-find ~/.gstack/sessions -mmin +120 -type f -delete 2>/dev/null || true
-_CONTRIB=$(~/.claude/skills/gstack/bin/gstack-config get gstack_contributor 2>/dev/null || true)
-_PROACTIVE=$(~/.claude/skills/gstack/bin/gstack-config get proactive 2>/dev/null || echo "true")
-_BRANCH=$(git branch --show-current 2>/dev/null || echo "unknown")
-echo "BRANCH: $_BRANCH"
-echo "PROACTIVE: $_PROACTIVE"
-_LAKE_SEEN=$([ -f ~/.gstack/.completeness-intro-seen ] && echo "yes" || echo "no")
-echo "LAKE_INTRO: $_LAKE_SEEN"
-mkdir -p ~/.gstack/analytics
-echo '{"skill":"${ctx.skillName}","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'","repo":"'$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null || echo "unknown")'"}'  >> ~/.gstack/analytics/skill-usage.jsonl 2>/dev/null || true
-\`\`\`
+function condenseOpenAIShortDescription(description: string): string {
+  const firstParagraph = description.split(/\n\s*\n/)[0] || description;
+  const collapsed = firstParagraph.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= OPENAI_SHORT_DESCRIPTION_LIMIT) return collapsed;
 
-If \`PROACTIVE\` is \`"false"\`, do not proactively suggest gstack skills — only invoke
-them when the user explicitly asks. The user opted out of proactive suggestions.
-
-If output shows \`UPGRADE_AVAILABLE <old> <new>\`: read \`~/.claude/skills/gstack/gstack-upgrade/SKILL.md\` and follow the "Inline upgrade flow" (auto-upgrade if configured, otherwise AskUserQuestion with 4 options, write snooze state if declined). If \`JUST_UPGRADED <from> <to>\`: tell user "Running gstack v{to} (just updated!)" and continue.
-
-If \`LAKE_INTRO\` is \`no\`: Before continuing, introduce the Completeness Principle.
-Tell the user: "gstack follows the **Boil the Lake** principle — always do the complete
-thing when AI makes the marginal cost near-zero. Read more: https://garryslist.org/posts/boil-the-ocean"
-Then offer to open the essay in their default browser:
-
-\`\`\`bash
-open https://garryslist.org/posts/boil-the-ocean
-touch ~/.gstack/.completeness-intro-seen
-\`\`\`
-
-Only run \`open\` if the user says yes. Always run \`touch\` to mark as seen. This only happens once.
-
-## AskUserQuestion Format
-
-**ALWAYS follow this structure for every AskUserQuestion call:**
-1. **Re-ground:** State the project, the current branch (use the \`_BRANCH\` value printed by the preamble — NOT any branch from conversation history or gitStatus), and the current plan/task. (1-2 sentences)
-2. **Simplify:** Explain the problem in plain English a smart 16-year-old could follow. No raw function names, no internal jargon, no implementation details. Use concrete examples and analogies. Say what it DOES, not what it's called.
-3. **Recommend:** \`RECOMMENDATION: Choose [X] because [one-line reason]\` — always prefer the complete option over shortcuts (see Completeness Principle). Include \`Completeness: X/10\` for each option. Calibration: 10 = complete implementation (all edge cases, full coverage), 7 = covers happy path but skips some edges, 3 = shortcut that defers significant work. If both options are 8+, pick the higher; if one is ≤5, flag it.
-4. **Options:** Lettered options: \`A) ... B) ... C) ...\` — when an option involves effort, show both scales: \`(human: ~X / CC: ~Y)\`
-
-Assume the user hasn't looked at this window in 20 minutes and doesn't have the code open. If you'd need to read the source to understand your own explanation, it's too complex.
-
-Per-skill instructions may add additional formatting rules on top of this baseline.
-
-## Completeness Principle — Boil the Lake
-
-AI-assisted coding makes the marginal cost of completeness near-zero. When you present options:
-
-- If Option A is the complete implementation (full parity, all edge cases, 100% coverage) and Option B is a shortcut that saves modest effort — **always recommend A**. The delta between 80 lines and 150 lines is meaningless with CC+gstack. "Good enough" is the wrong instinct when "complete" costs minutes more.
-- **Lake vs. ocean:** A "lake" is boilable — 100% test coverage for a module, full feature implementation, handling all edge cases, complete error paths. An "ocean" is not — rewriting an entire system from scratch, adding features to dependencies you don't control, multi-quarter platform migrations. Recommend boiling lakes. Flag oceans as out of scope.
-- **When estimating effort**, always show both scales: human team time and CC+gstack time. The compression ratio varies by task type — use this reference:
-
-| Task type | Human team | CC+gstack | Compression |
-|-----------|-----------|-----------|-------------|
-| Boilerplate / scaffolding | 2 days | 15 min | ~100x |
-| Test writing | 1 day | 15 min | ~50x |
-| Feature implementation | 1 week | 30 min | ~30x |
-| Bug fix + regression test | 4 hours | 15 min | ~20x |
-| Architecture / design | 2 days | 4 hours | ~5x |
-| Research / exploration | 1 day | 3 hours | ~3x |
-
-- This principle applies to test coverage, error handling, documentation, edge cases, and feature completeness. Don't skip the last 10% to "save time" — with AI, that 10% costs seconds.
-
-**Anti-patterns — DON'T do this:**
-- BAD: "Choose B — it covers 90% of the value with less code." (If A is only 70 lines more, choose A.)
-- BAD: "We can skip edge case handling to save time." (Edge case handling costs minutes with CC.)
-- BAD: "Let's defer test coverage to a follow-up PR." (Tests are the cheapest lake to boil.)
-- BAD: Quoting only human-team effort: "This would take 2 weeks." (Say: "2 weeks human / ~1 hour CC.")
-
-## Contributor Mode
-
-If \`_CONTRIB\` is \`true\`: you are in **contributor mode**. You're a gstack user who also helps make it better.
-
-**At the end of each major workflow step** (not after every single command), reflect on the gstack tooling you used. Rate your experience 0 to 10. If it wasn't a 10, think about why. If there is an obvious, actionable bug OR an insightful, interesting thing that could have been done better by gstack code or skill markdown — file a field report. Maybe our contributor will help make us better!
-
-**Calibration — this is the bar:** For example, \`$B js "await fetch(...)"\` used to fail with \`SyntaxError: await is only valid in async functions\` because gstack didn't wrap expressions in async context. Small, but the input was reasonable and gstack should have handled it — that's the kind of thing worth filing. Things less consequential than this, ignore.
-
-**NOT worth filing:** user's app bugs, network errors to user's URL, auth failures on user's site, user's own JS logic bugs.
-
-**To file:** write \`~/.gstack/contributor-logs/{slug}.md\` with **all sections below** (do not truncate — include every section through the Date/Version footer):
-
-\`\`\`
-# {Title}
-
-Hey gstack team — ran into this while using /{skill-name}:
-
-**What I was trying to do:** {what the user/agent was attempting}
-**What happened instead:** {what actually happened}
-**My rating:** {0-10} — {one sentence on why it wasn't a 10}
-
-## Steps to reproduce
-1. {step}
-
-## Raw output
-\`\`\`
-{paste the actual error or unexpected output here}
-\`\`\`
-
-## What would make this a 10
-{one sentence: what gstack should have done differently}
-
-**Date:** {YYYY-MM-DD} | **Version:** {gstack version} | **Skill:** /{skill}
-\`\`\`
-
-Slug: lowercase, hyphens, max 60 chars (e.g. \`browse-js-no-await\`). Skip if file already exists. Max 3 reports per session. File inline and continue — don't stop the workflow. Tell user: "Filed gstack field report: {title}"
-
-## Completion Status Protocol
-
-When completing a skill workflow, report status using one of:
-- **DONE** — All steps completed successfully. Evidence provided for each claim.
-- **DONE_WITH_CONCERNS** — Completed, but with issues the user should know about. List each concern.
-- **BLOCKED** — Cannot proceed. State what is blocking and what was tried.
-- **NEEDS_CONTEXT** — Missing information required to continue. State exactly what you need.
-
-### Escalation
-
-It is always OK to stop and say "this is too hard for me" or "I'm not confident in this result."
-
-Bad work is worse than no work. You will not be penalized for escalating.
-- If you have attempted a task 3 times without success, STOP and escalate.
-- If you are uncertain about a security-sensitive change, STOP and escalate.
-- If the scope of work exceeds what you can verify, STOP and escalate.
-
-Escalation format:
-\`\`\`
-STATUS: BLOCKED | NEEDS_CONTEXT
-REASON: [1-2 sentences]
-ATTEMPTED: [what you tried]
-RECOMMENDATION: [what the user should do next]
-\`\`\``;
+  const truncated = collapsed.slice(0, OPENAI_SHORT_DESCRIPTION_LIMIT - 3);
+  const lastSpace = truncated.lastIndexOf(' ');
+  const safe = lastSpace > 40 ? truncated.slice(0, lastSpace) : truncated;
+  return `${safe}...`;
 }
 
-function generateBrowseSetup(_ctx: TemplateContext): string {
-  return `## SETUP (run this check BEFORE any browse command)
-
-\`\`\`bash
-_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-B=""
-[ -n "$_ROOT" ] && [ -x "$_ROOT/.claude/skills/gstack/browse/dist/browse" ] && B="$_ROOT/.claude/skills/gstack/browse/dist/browse"
-[ -z "$B" ] && B=~/.claude/skills/gstack/browse/dist/browse
-if [ -x "$B" ]; then
-  echo "READY: $B"
-else
-  echo "NEEDS_SETUP"
-fi
-\`\`\`
-
-If \`NEEDS_SETUP\`:
-1. Tell the user: "gstack browse needs a one-time build (~10 seconds). OK to proceed?" Then STOP and wait.
-2. Run: \`cd <SKILL_DIR> && ./setup\`
-3. If \`bun\` is not installed: \`curl -fsSL https://bun.sh/install | bash\``;
+/**
+ * The sentence Codex's skill picker inserts when a user chooses the skill.
+ * A template sets it with a `codex_default_prompt:` frontmatter key (one line,
+ * optionally quoted; `$<display name>` is Codex's own skill reference). Without
+ * the key the prompt is the generic fallback, so every skill keeps a valid entry.
+ */
+export function extractCodexDefaultPrompt(tmplContent: string): string | undefined {
+  const fmEnd = tmplContent.startsWith('---\n') ? tmplContent.indexOf('\n---', 4) : -1;
+  if (fmEnd === -1) return undefined;
+  const match = tmplContent.slice(4, fmEnd).match(/^codex_default_prompt:[ \t]*(.+?)[ \t]*$/m);
+  if (!match) return undefined;
+  const raw = match[1];
+  const quoted = raw.match(/^"(.*)"$/) || raw.match(/^'(.*)'$/);
+  const value = quoted ? quoted[1] : raw;
+  return value.length > 0 ? value : undefined;
 }
 
-function generateBaseBranchDetect(_ctx: TemplateContext): string {
-  return `## Step 0: Detect base branch
-
-Determine which branch this PR targets. Use the result as "the base branch" in all subsequent steps.
-
-1. Check if a PR already exists for this branch:
-   \`gh pr view --json baseRefName -q .baseRefName\`
-   If this succeeds, use the printed branch name as the base branch.
-
-2. If no PR exists (command fails), detect the repo's default branch:
-   \`gh repo view --json defaultBranchRef -q .defaultBranchRef.name\`
-
-3. If both commands fail, fall back to \`main\`.
-
-Print the detected base branch name. In every subsequent \`git diff\`, \`git log\`,
-\`git fetch\`, \`git merge\`, and \`gh pr create\` command, substitute the detected
-branch name wherever the instructions say "the base branch."
-
----`;
+export function generateOpenAIYaml(displayName: string, shortDescription: string, defaultPrompt?: string): string {
+  return `interface:
+  display_name: ${JSON.stringify(displayName)}
+  short_description: ${JSON.stringify(shortDescription)}
+  default_prompt: ${JSON.stringify(defaultPrompt ?? `Use ${displayName} for this task.`)}
+policy:
+  allow_implicit_invocation: true
+`;
 }
 
-function generateQAMethodology(_ctx: TemplateContext): string {
-  return `## Modes
-
-### Diff-aware (automatic when on a feature branch with no URL)
-
-This is the **primary mode** for developers verifying their work. When the user says \`/qa\` without a URL and the repo is on a feature branch, automatically:
-
-1. **Analyze the branch diff** to understand what changed:
-   \`\`\`bash
-   git diff main...HEAD --name-only
-   git log main..HEAD --oneline
-   \`\`\`
-
-2. **Identify affected pages/routes** from the changed files:
-   - Controller/route files → which URL paths they serve
-   - View/template/component files → which pages render them
-   - Model/service files → which pages use those models (check controllers that reference them)
-   - CSS/style files → which pages include those stylesheets
-   - API endpoints → test them directly with \`$B js "await fetch('/api/...')"\`
-   - Static pages (markdown, HTML) → navigate to them directly
-
-   **If no obvious pages/routes are identified from the diff:** Do not skip browser testing. The user invoked /qa because they want browser-based verification. Fall back to Quick mode — navigate to the homepage, follow the top 5 navigation targets, check console for errors, and test any interactive elements found. Backend, config, and infrastructure changes affect app behavior — always verify the app still works.
-
-3. **Detect the running app** — check common local dev ports:
-   \`\`\`bash
-   $B goto http://localhost:3000 2>/dev/null && echo "Found app on :3000" || \\
-   $B goto http://localhost:4000 2>/dev/null && echo "Found app on :4000" || \\
-   $B goto http://localhost:8080 2>/dev/null && echo "Found app on :8080"
-   \`\`\`
-   If no local app is found, check for a staging/preview URL in the PR or environment. If nothing works, ask the user for the URL.
-
-4. **Test each affected page/route:**
-   - Navigate to the page
-   - Take a screenshot
-   - Check console for errors
-   - If the change was interactive (forms, buttons, flows), test the interaction end-to-end
-   - Use \`snapshot -D\` before and after actions to verify the change had the expected effect
-
-5. **Cross-reference with commit messages and PR description** to understand *intent* — what should the change do? Verify it actually does that.
-
-6. **Check TODOS.md** (if it exists) for known bugs or issues related to the changed files. If a TODO describes a bug that this branch should fix, add it to your test plan. If you find a new bug during QA that isn't in TODOS.md, note it in the report.
-
-7. **Report findings** scoped to the branch changes:
-   - "Changes tested: N pages/routes affected by this branch"
-   - For each: does it work? Screenshot evidence.
-   - Any regressions on adjacent pages?
-
-**If the user provides a URL with diff-aware mode:** Use that URL as the base but still scope testing to the changed files.
-
-### Full (default when URL is provided)
-Systematic exploration. Visit every reachable page. Document 5-10 well-evidenced issues. Produce health score. Takes 5-15 minutes depending on app size.
-
-### Quick (\`--quick\`)
-30-second smoke test. Visit homepage + top 5 navigation targets. Check: page loads? Console errors? Broken links? Produce health score. No detailed issue documentation.
-
-### Regression (\`--regression <baseline>\`)
-Run full mode, then load \`baseline.json\` from a previous run. Diff: which issues are fixed? Which are new? What's the score delta? Append regression section to report.
-
----
-
-## Workflow
-
-### Phase 1: Initialize
-
-1. Find browse binary (see Setup above)
-2. Create output directories
-3. Copy report template from \`qa/templates/qa-report-template.md\` to output dir
-4. Start timer for duration tracking
-
-### Phase 2: Authenticate (if needed)
-
-**If the user specified auth credentials:**
-
-\`\`\`bash
-$B goto <login-url>
-$B snapshot -i                    # find the login form
-$B fill @e3 "user@example.com"
-$B fill @e4 "[REDACTED]"         # NEVER include real passwords in report
-$B click @e5                      # submit
-$B snapshot -D                    # verify login succeeded
-\`\`\`
-
-**If the user provided a cookie file:**
-
-\`\`\`bash
-$B cookie-import cookies.json
-$B goto <target-url>
-\`\`\`
-
-**If 2FA/OTP is required:** Ask the user for the code and wait.
-
-**If CAPTCHA blocks you:** Tell the user: "Please complete the CAPTCHA in the browser, then tell me to continue."
-
-### Phase 3: Orient
-
-Get a map of the application:
-
-\`\`\`bash
-$B goto <target-url>
-$B snapshot -i -a -o "$REPORT_DIR/screenshots/initial.png"
-$B links                          # map navigation structure
-$B console --errors               # any errors on landing?
-\`\`\`
-
-**Detect framework** (note in report metadata):
-- \`__next\` in HTML or \`_next/data\` requests → Next.js
-- \`csrf-token\` meta tag → Rails
-- \`wp-content\` in URLs → WordPress
-- Client-side routing with no page reloads → SPA
-
-**For SPAs:** The \`links\` command may return few results because navigation is client-side. Use \`snapshot -i\` to find nav elements (buttons, menu items) instead.
-
-### Phase 4: Explore
-
-Visit pages systematically. At each page:
-
-\`\`\`bash
-$B goto <page-url>
-$B snapshot -i -a -o "$REPORT_DIR/screenshots/page-name.png"
-$B console --errors
-\`\`\`
-
-Then follow the **per-page exploration checklist** (see \`qa/references/issue-taxonomy.md\`):
-
-1. **Visual scan** — Look at the annotated screenshot for layout issues
-2. **Interactive elements** — Click buttons, links, controls. Do they work?
-3. **Forms** — Fill and submit. Test empty, invalid, edge cases
-4. **Navigation** — Check all paths in and out
-5. **States** — Empty state, loading, error, overflow
-6. **Console** — Any new JS errors after interactions?
-7. **Responsiveness** — Check mobile viewport if relevant:
-   \`\`\`bash
-   $B viewport 375x812
-   $B screenshot "$REPORT_DIR/screenshots/page-mobile.png"
-   $B viewport 1280x720
-   \`\`\`
-
-**Depth judgment:** Spend more time on core features (homepage, dashboard, checkout, search) and less on secondary pages (about, terms, privacy).
-
-**Quick mode:** Only visit homepage + top 5 navigation targets from the Orient phase. Skip the per-page checklist — just check: loads? Console errors? Broken links visible?
-
-### Phase 5: Document
-
-Document each issue **immediately when found** — don't batch them.
-
-**Two evidence tiers:**
-
-**Interactive bugs** (broken flows, dead buttons, form failures):
-1. Take a screenshot before the action
-2. Perform the action
-3. Take a screenshot showing the result
-4. Use \`snapshot -D\` to show what changed
-5. Write repro steps referencing screenshots
-
-\`\`\`bash
-$B screenshot "$REPORT_DIR/screenshots/issue-001-step-1.png"
-$B click @e5
-$B screenshot "$REPORT_DIR/screenshots/issue-001-result.png"
-$B snapshot -D
-\`\`\`
-
-**Static bugs** (typos, layout issues, missing images):
-1. Take a single annotated screenshot showing the problem
-2. Describe what's wrong
-
-\`\`\`bash
-$B snapshot -i -a -o "$REPORT_DIR/screenshots/issue-002.png"
-\`\`\`
-
-**Write each issue to the report immediately** using the template format from \`qa/templates/qa-report-template.md\`.
-
-### Phase 6: Wrap Up
-
-1. **Compute health score** using the rubric below
-2. **Write "Top 3 Things to Fix"** — the 3 highest-severity issues
-3. **Write console health summary** — aggregate all console errors seen across pages
-4. **Update severity counts** in the summary table
-5. **Fill in report metadata** — date, duration, pages visited, screenshot count, framework
-6. **Save baseline** — write \`baseline.json\` with:
-   \`\`\`json
-   {
-     "date": "YYYY-MM-DD",
-     "url": "<target>",
-     "healthScore": N,
-     "issues": [{ "id": "ISSUE-001", "title": "...", "severity": "...", "category": "..." }],
-     "categoryScores": { "console": N, "links": N, ... }
-   }
-   \`\`\`
-
-**Regression mode:** After writing the report, load the baseline file. Compare:
-- Health score delta
-- Issues fixed (in baseline but not current)
-- New issues (in current but not baseline)
-- Append the regression section to the report
-
----
-
-## Health Score Rubric
-
-Compute each category score (0-100), then take the weighted average.
-
-### Console (weight: 15%)
-- 0 errors → 100
-- 1-3 errors → 70
-- 4-10 errors → 40
-- 10+ errors → 10
-
-### Links (weight: 10%)
-- 0 broken → 100
-- Each broken link → -15 (minimum 0)
-
-### Per-Category Scoring (Visual, Functional, UX, Content, Performance, Accessibility)
-Each category starts at 100. Deduct per finding:
-- Critical issue → -25
-- High issue → -15
-- Medium issue → -8
-- Low issue → -3
-Minimum 0 per category.
-
-### Weights
-| Category | Weight |
-|----------|--------|
-| Console | 15% |
-| Links | 10% |
-| Visual | 10% |
-| Functional | 20% |
-| UX | 15% |
-| Performance | 10% |
-| Content | 5% |
-| Accessibility | 15% |
-
-### Final Score
-\`score = Σ (category_score × weight)\`
-
----
-
-## Framework-Specific Guidance
-
-### Next.js
-- Check console for hydration errors (\`Hydration failed\`, \`Text content did not match\`)
-- Monitor \`_next/data\` requests in network — 404s indicate broken data fetching
-- Test client-side navigation (click links, don't just \`goto\`) — catches routing issues
-- Check for CLS (Cumulative Layout Shift) on pages with dynamic content
-
-### Rails
-- Check for N+1 query warnings in console (if development mode)
-- Verify CSRF token presence in forms
-- Test Turbo/Stimulus integration — do page transitions work smoothly?
-- Check for flash messages appearing and dismissing correctly
-
-### WordPress
-- Check for plugin conflicts (JS errors from different plugins)
-- Verify admin bar visibility for logged-in users
-- Test REST API endpoints (\`/wp-json/\`)
-- Check for mixed content warnings (common with WP)
-
-### General SPA (React, Vue, Angular)
-- Use \`snapshot -i\` for navigation — \`links\` command misses client-side routes
-- Check for stale state (navigate away and back — does data refresh?)
-- Test browser back/forward — does the app handle history correctly?
-- Check for memory leaks (monitor console after extended use)
-
----
-
-## Important Rules
-
-1. **Repro is everything.** Every issue needs at least one screenshot. No exceptions.
-2. **Verify before documenting.** Retry the issue once to confirm it's reproducible, not a fluke.
-3. **Never include credentials.** Write \`[REDACTED]\` for passwords in repro steps.
-4. **Write incrementally.** Append each issue to the report as you find it. Don't batch.
-5. **Never read source code.** Test as a user, not a developer.
-6. **Check console after every interaction.** JS errors that don't surface visually are still bugs.
-7. **Test like a user.** Use realistic data. Walk through complete workflows end-to-end.
-8. **Depth over breadth.** 5-10 well-documented issues with evidence > 20 vague descriptions.
-9. **Never delete output files.** Screenshots and reports accumulate — that's intentional.
-10. **Use \`snapshot -C\` for tricky UIs.** Finds clickable divs that the accessibility tree misses.
-11. **Show screenshots to the user.** After every \`$B screenshot\`, \`$B snapshot -a -o\`, or \`$B responsive\` command, use the Read tool on the output file(s) so the user can see them inline. For \`responsive\` (3 files), Read all three. This is critical — without it, screenshots are invisible to the user.
-12. **Never refuse to use the browser.** When the user invokes /qa or /qa-only, they are requesting browser-based testing. Never suggest evals, unit tests, or other alternatives as a substitute. Even if the diff appears to have no UI changes, backend changes affect app behavior — always open the browser and test.`;
+/**
+ * Transform frontmatter for external hosts.
+ * Claude: strips template-only fields, adds disable-model-invocation to manual_only skills.
+ * Codex: keeps name + description only, enforces 1024-char limit.
+ * Factory: keeps name + description + user-invocable, conditionally adds disable-model-invocation.
+ */
+function transformFrontmatter(content: string, host: Host): string {
+  const hostConfig = getHostConfig(host);
+  const fm = hostConfig.frontmatter;
+  const templateFrontmatter = content.startsWith('---\n') ? content.slice(4, content.indexOf('\n---', 4)) : '';
+  const escape = (s: unknown) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const conditionalLines = (fm.conditionalFields || [])
+    .filter(rule => Object.entries(rule.if).every(([k, v]) => new RegExp(`^${escape(k)}:[ \\t]*${escape(v)}[ \\t]*$`, 'm').test(templateFrontmatter)))
+    .flatMap(rule => Object.entries(rule.add))
+    .filter(([key]) => !new RegExp(`^${escape(key)}:`, 'm').test(templateFrontmatter))
+    .map(([key, value]) => `${key}: ${value}\n`)
+    .join('');
+
+  if (fm.mode === 'denylist') {
+    // Denylist mode: strip listed fields, keep everything else
+    for (const field of fm.stripFields || []) {
+      if (field === 'voice-triggers') {
+        content = content.replace(/^voice-triggers:\n(?:\s+-\s+"[^"]*"\n?)*/m, '');
+      } else {
+        content = content.replace(new RegExp(`^${field}:\\s*.*\\n`, 'm'), '');
+      }
+    }
+    return conditionalLines ? content.replace('\n---\n', () => `\n${conditionalLines}---\n`) : content;
+  }
+
+  // Allowlist mode: reconstruct frontmatter with only allowed fields
+  const fmStart = content.indexOf('---\n');
+  if (fmStart !== 0) return content;
+  const fmEnd = content.indexOf('\n---', fmStart + 4);
+  if (fmEnd === -1) return content;
+  const frontmatter = content.slice(fmStart + 4, fmEnd);
+  const body = content.slice(fmEnd + 4);
+  const { name, description: fullDescription } = extractNameAndDescription(content);
+  const description = fm.descriptionLead ? withTriggerLead(fullDescription, frontmatterList(content, 'triggers'), fm.descriptionLead) : fullDescription;
+
+  // Description limit enforcement
+  if (fm.descriptionLimit) {
+    const behavior = fm.descriptionLimitBehavior || 'error';
+    if (description.length > fm.descriptionLimit) {
+      if (behavior === 'error') {
+        throw new Error(
+          `${hostConfig.displayName} description for "${name}" is ${description.length} chars (max ${fm.descriptionLimit}). ` +
+          `Compress the description in the .tmpl file.`
+        );
+      } else if (behavior === 'warn') {
+        console.warn(`WARNING: ${hostConfig.displayName} description for "${name}" exceeds ${fm.descriptionLimit} chars`);
+      }
+      // 'truncate' — silently proceed
+    }
+  }
+
+  // Build frontmatter with allowed fields
+  const indentedDesc = description.split('\n').map(l => `  ${l}`).join('\n');
+  const fmName = fm.nameMatchesDirectory && name !== 'gstack' && !name.startsWith('gstack-') ? `gstack-${name}` : name;
+  let newFm = `---\nname: ${fmName}\ndescription: |\n${indentedDesc}\n`;
+
+  // Add extra fields (host-wide)
+  if (fm.extraFields) {
+    for (const [key, value] of Object.entries(fm.extraFields)) {
+      if (key !== 'name' && key !== 'description') {
+        newFm += `${key}: ${value}\n`;
+      }
+    }
+  }
+
+  newFm += conditionalLines;
+
+  // Preserve additional keepFields beyond name and description
+  if (fm.keepFields) {
+    for (const field of fm.keepFields) {
+      if (field === 'name' || field === 'description') continue;
+      // Match YAML field with possible multi-line/array value (indented lines after colon)
+      const fieldMatch = frontmatter.match(new RegExp(`^${field}:(.*(?:\\n(?:[ \\t]+.+))*)`, 'm'));
+      if (fieldMatch) {
+        newFm += `${field}:${fieldMatch[1]}\n`;
+      }
+    }
+  }
+
+  // Rename fields (copy values from template frontmatter with new keys)
+  if (fm.renameFields) {
+    for (const [oldName, newName] of Object.entries(fm.renameFields)) {
+      const fieldMatch = frontmatter.match(new RegExp(`^${oldName}:(.+(?:\\n(?:\\s+.+)*)?)`, 'm'));
+      if (fieldMatch) {
+        newFm += `${newName}:${fieldMatch[1]}\n`;
+      }
+    }
+  }
+
+  newFm += '---';
+  return newFm + body;
 }
 
-function generateDesignReviewLite(_ctx: TemplateContext): string {
-  return `## Design Review (conditional, diff-scoped)
+/**
+ * Extract hook descriptions from frontmatter for inline safety prose.
+ * Returns a description of what the hooks do, or null if no hooks.
+ */
+function extractHookSafetyProse(tmplContent: string, hostConfig: HostConfig): string | null {
+  if (!tmplContent.match(/^hooks:/m)) return null;
+  if (hostConfig.capabilities.safetyHooks === 'enforced') return null;
 
-Check if the diff touches frontend files using \`gstack-diff-scope\`:
+  // Parse the hook matchers to build a human-readable safety description
+  const matchers: string[] = [];
+  const matcherRegex = /matcher:\s*"(\w+)"/g;
+  let m;
+  while ((m = matcherRegex.exec(tmplContent)) !== null) {
+    if (!matchers.includes(m[1])) matchers.push(m[1]);
+  }
 
-\`\`\`bash
-source <(~/.claude/skills/gstack/bin/gstack-diff-scope <base> 2>/dev/null)
-\`\`\`
+  if (matchers.length === 0) return null;
 
-**If \`SCOPE_FRONTEND=false\`:** Skip design review silently. No output.
+  // Build safety prose based on what tools are hooked
+  const toolDescriptions: Record<string, string> = {
+    Bash: 'check bash commands for destructive operations (rm -rf, DROP TABLE, force-push, git reset --hard, etc.) before execution',
+    Edit: 'verify file edits are within the allowed scope boundary before applying',
+    Write: 'verify file writes are within the allowed scope boundary before applying',
+  };
 
-**If \`SCOPE_FRONTEND=true\`:**
+  const safetyChecks = matchers
+    .map(t => toolDescriptions[t] || `check ${t} operations for safety`)
+    .join(', and ');
 
-1. **Check for DESIGN.md.** If \`DESIGN.md\` or \`design-system.md\` exists in the repo root, read it. All design findings are calibrated against it — patterns blessed in DESIGN.md are not flagged. If not found, use universal design principles.
-
-2. **Read \`.claude/skills/review/design-checklist.md\`.** If the file cannot be read, skip design review with a note: "Design checklist not found — skipping design review."
-
-3. **Read each changed frontend file** (full file, not just diff hunks). Frontend files are identified by the patterns listed in the checklist.
-
-4. **Apply the design checklist** against the changed files. For each item:
-   - **[HIGH] mechanical CSS fix** (\`outline: none\`, \`!important\`, \`font-size < 16px\`): classify as AUTO-FIX
-   - **[HIGH/MEDIUM] design judgment needed**: classify as ASK
-   - **[LOW] intent-based detection**: present as "Possible — verify visually or run /design-review"
-
-5. **Include findings** in the review output under a "Design Review" header, following the output format in the checklist. Design findings merge with code review findings into the same Fix-First flow.
-
-6. **Log the result** for the Review Readiness Dashboard:
-
-\`\`\`bash
-~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"design-review-lite","timestamp":"TIMESTAMP","status":"STATUS","findings":N,"auto_fixed":M,"commit":"COMMIT"}'
-\`\`\`
-
-Substitute: TIMESTAMP = ISO 8601 datetime, STATUS = "clean" if 0 findings or "issues_found", N = total findings, M = auto-fixed count, COMMIT = output of \`git rev-parse --short HEAD\`.`;
+  return `> **Safety Advisory — not enforced on ${hostConfig.displayName}:** advisory, not blocked. ${hostConfig.displayName} runs no gstack safety hooks, so nothing stops a command automatically. On Claude Code this skill's hooks ${safetyChecks}; here, do those checks yourself: always pause and verify before executing potentially destructive operations. If uncertain about a command's safety, ask the user for confirmation before proceeding.`;
 }
 
-// NOTE: design-checklist.md is a subset of this methodology for code-level detection.
-// When adding items here, also update review/design-checklist.md, and vice versa.
-function generateDesignMethodology(_ctx: TemplateContext): string {
-  return `## Modes
-
-### Full (default)
-Systematic review of all pages reachable from homepage. Visit 5-8 pages. Full checklist evaluation, responsive screenshots, interaction flow testing. Produces complete design audit report with letter grades.
-
-### Quick (\`--quick\`)
-Homepage + 2 key pages only. First Impression + Design System Extraction + abbreviated checklist. Fastest path to a design score.
-
-### Deep (\`--deep\`)
-Comprehensive review: 10-15 pages, every interaction flow, exhaustive checklist. For pre-launch audits or major redesigns.
-
-### Diff-aware (automatic when on a feature branch with no URL)
-When on a feature branch, scope to pages affected by the branch changes:
-1. Analyze the branch diff: \`git diff main...HEAD --name-only\`
-2. Map changed files to affected pages/routes
-3. Detect running app on common local ports (3000, 4000, 8080)
-4. Audit only affected pages, compare design quality before/after
-
-### Regression (\`--regression\` or previous \`design-baseline.json\` found)
-Run full audit, then load previous \`design-baseline.json\`. Compare: per-category grade deltas, new findings, resolved findings. Output regression table in report.
-
----
-
-## Phase 1: First Impression
-
-The most uniquely designer-like output. Form a gut reaction before analyzing anything.
-
-1. Navigate to the target URL
-2. Take a full-page desktop screenshot: \`$B screenshot "$REPORT_DIR/screenshots/first-impression.png"\`
-3. Write the **First Impression** using this structured critique format:
-   - "The site communicates **[what]**." (what it says at a glance — competence? playfulness? confusion?)
-   - "I notice **[observation]**." (what stands out, positive or negative — be specific)
-   - "The first 3 things my eye goes to are: **[1]**, **[2]**, **[3]**." (hierarchy check — are these intentional?)
-   - "If I had to describe this in one word: **[word]**." (gut verdict)
-
-This is the section users read first. Be opinionated. A designer doesn't hedge — they react.
-
----
-
-## Phase 2: Design System Extraction
-
-Extract the actual design system the site uses (not what a DESIGN.md says, but what's rendered):
-
-\`\`\`bash
-# Fonts in use (capped at 500 elements to avoid timeout)
-$B js "JSON.stringify([...new Set([...document.querySelectorAll('*')].slice(0,500).map(e => getComputedStyle(e).fontFamily))])"
-
-# Color palette in use
-$B js "JSON.stringify([...new Set([...document.querySelectorAll('*')].slice(0,500).flatMap(e => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor]).filter(c => c !== 'rgba(0, 0, 0, 0)'))])"
-
-# Heading hierarchy
-$B js "JSON.stringify([...document.querySelectorAll('h1,h2,h3,h4,h5,h6')].map(h => ({tag:h.tagName, text:h.textContent.trim().slice(0,50), size:getComputedStyle(h).fontSize, weight:getComputedStyle(h).fontWeight})))"
-
-# Touch target audit (find undersized interactive elements)
-$B js "JSON.stringify([...document.querySelectorAll('a,button,input,[role=button]')].filter(e => {const r=e.getBoundingClientRect(); return r.width>0 && (r.width<44||r.height<44)}).map(e => ({tag:e.tagName, text:(e.textContent||'').trim().slice(0,30), w:Math.round(e.getBoundingClientRect().width), h:Math.round(e.getBoundingClientRect().height)})).slice(0,20))"
-
-# Performance baseline
-$B perf
-\`\`\`
-
-Structure findings as an **Inferred Design System**:
-- **Fonts:** list with usage counts. Flag if >3 distinct font families.
-- **Colors:** palette extracted. Flag if >12 unique non-gray colors. Note warm/cool/mixed.
-- **Heading Scale:** h1-h6 sizes. Flag skipped levels, non-systematic size jumps.
-- **Spacing Patterns:** sample padding/margin values. Flag non-scale values.
-
-After extraction, offer: *"Want me to save this as your DESIGN.md? I can lock in these observations as your project's design system baseline."*
-
----
-
-## Phase 3: Page-by-Page Visual Audit
-
-For each page in scope:
-
-\`\`\`bash
-$B goto <url>
-$B snapshot -i -a -o "$REPORT_DIR/screenshots/{page}-annotated.png"
-$B responsive "$REPORT_DIR/screenshots/{page}"
-$B console --errors
-$B perf
-\`\`\`
-
-### Auth Detection
-
-After the first navigation, check if the URL changed to a login-like path:
-\`\`\`bash
-$B url
-\`\`\`
-If URL contains \`/login\`, \`/signin\`, \`/auth\`, or \`/sso\`: the site requires authentication. AskUserQuestion: "This site requires authentication. Want to import cookies from your browser? Run \`/setup-browser-cookies\` first if needed."
-
-### Design Audit Checklist (10 categories, ~80 items)
-
-Apply these at each page. Each finding gets an impact rating (high/medium/polish) and category.
-
-**1. Visual Hierarchy & Composition** (8 items)
-- Clear focal point? One primary CTA per view?
-- Eye flows naturally top-left to bottom-right?
-- Visual noise — competing elements fighting for attention?
-- Information density appropriate for content type?
-- Z-index clarity — nothing unexpectedly overlapping?
-- Above-the-fold content communicates purpose in 3 seconds?
-- Squint test: hierarchy still visible when blurred?
-- White space is intentional, not leftover?
-
-**2. Typography** (15 items)
-- Font count <=3 (flag if more)
-- Scale follows ratio (1.25 major third or 1.333 perfect fourth)
-- Line-height: 1.5x body, 1.15-1.25x headings
-- Measure: 45-75 chars per line (66 ideal)
-- Heading hierarchy: no skipped levels (h1→h3 without h2)
-- Weight contrast: >=2 weights used for hierarchy
-- No blacklisted fonts (Papyrus, Comic Sans, Lobster, Impact, Jokerman)
-- If primary font is Inter/Roboto/Open Sans/Poppins → flag as potentially generic
-- \`text-wrap: balance\` or \`text-pretty\` on headings (check via \`$B css <heading> text-wrap\`)
-- Curly quotes used, not straight quotes
-- Ellipsis character (\`…\`) not three dots (\`...\`)
-- \`font-variant-numeric: tabular-nums\` on number columns
-- Body text >= 16px
-- Caption/label >= 12px
-- No letterspacing on lowercase text
-
-**3. Color & Contrast** (10 items)
-- Palette coherent (<=12 unique non-gray colors)
-- WCAG AA: body text 4.5:1, large text (18px+) 3:1, UI components 3:1
-- Semantic colors consistent (success=green, error=red, warning=yellow/amber)
-- No color-only encoding (always add labels, icons, or patterns)
-- Dark mode: surfaces use elevation, not just lightness inversion
-- Dark mode: text off-white (~#E0E0E0), not pure white
-- Primary accent desaturated 10-20% in dark mode
-- \`color-scheme: dark\` on html element (if dark mode present)
-- No red/green only combinations (8% of men have red-green deficiency)
-- Neutral palette is warm or cool consistently — not mixed
-
-**4. Spacing & Layout** (12 items)
-- Grid consistent at all breakpoints
-- Spacing uses a scale (4px or 8px base), not arbitrary values
-- Alignment is consistent — nothing floats outside the grid
-- Rhythm: related items closer together, distinct sections further apart
-- Border-radius hierarchy (not uniform bubbly radius on everything)
-- Inner radius = outer radius - gap (nested elements)
-- No horizontal scroll on mobile
-- Max content width set (no full-bleed body text)
-- \`env(safe-area-inset-*)\` for notch devices
-- URL reflects state (filters, tabs, pagination in query params)
-- Flex/grid used for layout (not JS measurement)
-- Breakpoints: mobile (375), tablet (768), desktop (1024), wide (1440)
-
-**5. Interaction States** (10 items)
-- Hover state on all interactive elements
-- \`focus-visible\` ring present (never \`outline: none\` without replacement)
-- Active/pressed state with depth effect or color shift
-- Disabled state: reduced opacity + \`cursor: not-allowed\`
-- Loading: skeleton shapes match real content layout
-- Empty states: warm message + primary action + visual (not just "No items.")
-- Error messages: specific + include fix/next step
-- Success: confirmation animation or color, auto-dismiss
-- Touch targets >= 44px on all interactive elements
-- \`cursor: pointer\` on all clickable elements
-
-**6. Responsive Design** (8 items)
-- Mobile layout makes *design* sense (not just stacked desktop columns)
-- Touch targets sufficient on mobile (>= 44px)
-- No horizontal scroll on any viewport
-- Images handle responsive (srcset, sizes, or CSS containment)
-- Text readable without zooming on mobile (>= 16px body)
-- Navigation collapses appropriately (hamburger, bottom nav, etc.)
-- Forms usable on mobile (correct input types, no autoFocus on mobile)
-- No \`user-scalable=no\` or \`maximum-scale=1\` in viewport meta
-
-**7. Motion & Animation** (6 items)
-- Easing: ease-out for entering, ease-in for exiting, ease-in-out for moving
-- Duration: 50-700ms range (nothing slower unless page transition)
-- Purpose: every animation communicates something (state change, attention, spatial relationship)
-- \`prefers-reduced-motion\` respected (check: \`$B js "matchMedia('(prefers-reduced-motion: reduce)').matches"\`)
-- No \`transition: all\` — properties listed explicitly
-- Only \`transform\` and \`opacity\` animated (not layout properties like width, height, top, left)
-
-**8. Content & Microcopy** (8 items)
-- Empty states designed with warmth (message + action + illustration/icon)
-- Error messages specific: what happened + why + what to do next
-- Button labels specific ("Save API Key" not "Continue" or "Submit")
-- No placeholder/lorem ipsum text visible in production
-- Truncation handled (\`text-overflow: ellipsis\`, \`line-clamp\`, or \`break-words\`)
-- Active voice ("Install the CLI" not "The CLI will be installed")
-- Loading states end with \`…\` ("Saving…" not "Saving...")
-- Destructive actions have confirmation modal or undo window
-
-**9. AI Slop Detection** (10 anti-patterns — the blacklist)
-
-The test: would a human designer at a respected studio ever ship this?
-
-- Purple/violet/indigo gradient backgrounds or blue-to-purple color schemes
-- **The 3-column feature grid:** icon-in-colored-circle + bold title + 2-line description, repeated 3x symmetrically. THE most recognizable AI layout.
-- Icons in colored circles as section decoration (SaaS starter template look)
-- Centered everything (\`text-align: center\` on all headings, descriptions, cards)
-- Uniform bubbly border-radius on every element (same large radius on everything)
-- Decorative blobs, floating circles, wavy SVG dividers (if a section feels empty, it needs better content, not decoration)
-- Emoji as design elements (rockets in headings, emoji as bullet points)
-- Colored left-border on cards (\`border-left: 3px solid <accent>\`)
-- Generic hero copy ("Welcome to [X]", "Unlock the power of...", "Your all-in-one solution for...")
-- Cookie-cutter section rhythm (hero → 3 features → testimonials → pricing → CTA, every section same height)
-
-**10. Performance as Design** (6 items)
-- LCP < 2.0s (web apps), < 1.5s (informational sites)
-- CLS < 0.1 (no visible layout shifts during load)
-- Skeleton quality: shapes match real content, shimmer animation
-- Images: \`loading="lazy"\`, width/height dimensions set, WebP/AVIF format
-- Fonts: \`font-display: swap\`, preconnect to CDN origins
-- No visible font swap flash (FOUT) — critical fonts preloaded
-
----
-
-## Phase 4: Interaction Flow Review
-
-Walk 2-3 key user flows and evaluate the *feel*, not just the function:
-
-\`\`\`bash
-$B snapshot -i
-$B click @e3           # perform action
-$B snapshot -D          # diff to see what changed
-\`\`\`
-
-Evaluate:
-- **Response feel:** Does clicking feel responsive? Any delays or missing loading states?
-- **Transition quality:** Are transitions intentional or generic/absent?
-- **Feedback clarity:** Did the action clearly succeed or fail? Is the feedback immediate?
-- **Form polish:** Focus states visible? Validation timing correct? Errors near the source?
-
----
-
-## Phase 5: Cross-Page Consistency
-
-Compare screenshots and observations across pages for:
-- Navigation bar consistent across all pages?
-- Footer consistent?
-- Component reuse vs one-off designs (same button styled differently on different pages?)
-- Tone consistency (one page playful while another is corporate?)
-- Spacing rhythm carries across pages?
-
----
-
-## Phase 6: Compile Report
-
-### Output Locations
-
-**Local:** \`.gstack/design-reports/design-audit-{domain}-{YYYY-MM-DD}.md\`
-
-**Project-scoped:**
-\`\`\`bash
-source <(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null) && mkdir -p ~/.gstack/projects/$SLUG
-\`\`\`
-Write to: \`~/.gstack/projects/{slug}/{user}-{branch}-design-audit-{datetime}.md\`
-
-**Baseline:** Write \`design-baseline.json\` for regression mode:
-\`\`\`json
-{
-  "date": "YYYY-MM-DD",
-  "url": "<target>",
-  "designScore": "B",
-  "aiSlopScore": "C",
-  "categoryGrades": { "hierarchy": "A", "typography": "B", ... },
-  "findings": [{ "id": "FINDING-001", "title": "...", "impact": "high", "category": "typography" }]
-}
-\`\`\`
-
-### Scoring System
-
-**Dual headline scores:**
-- **Design Score: {A-F}** — weighted average of all 10 categories
-- **AI Slop Score: {A-F}** — standalone grade with pithy verdict
-
-**Per-category grades:**
-- **A:** Intentional, polished, delightful. Shows design thinking.
-- **B:** Solid fundamentals, minor inconsistencies. Looks professional.
-- **C:** Functional but generic. No major problems, no design point of view.
-- **D:** Noticeable problems. Feels unfinished or careless.
-- **F:** Actively hurting user experience. Needs significant rework.
-
-**Grade computation:** Each category starts at A. Each High-impact finding drops one letter grade. Each Medium-impact finding drops half a letter grade. Polish findings are noted but do not affect grade. Minimum is F.
-
-**Category weights for Design Score:**
-| Category | Weight |
-|----------|--------|
-| Visual Hierarchy | 15% |
-| Typography | 15% |
-| Spacing & Layout | 15% |
-| Color & Contrast | 10% |
-| Interaction States | 10% |
-| Responsive | 10% |
-| Content Quality | 10% |
-| AI Slop | 5% |
-| Motion | 5% |
-| Performance Feel | 5% |
-
-AI Slop is 5% of Design Score but also graded independently as a headline metric.
-
-### Regression Output
-
-When previous \`design-baseline.json\` exists or \`--regression\` flag is used:
-- Load baseline grades
-- Compare: per-category deltas, new findings, resolved findings
-- Append regression table to report
-
----
-
-## Design Critique Format
-
-Use structured feedback, not opinions:
-- "I notice..." — observation (e.g., "I notice the primary CTA competes with the secondary action")
-- "I wonder..." — question (e.g., "I wonder if users will understand what 'Process' means here")
-- "What if..." — suggestion (e.g., "What if we moved search to a more prominent position?")
-- "I think... because..." — reasoned opinion (e.g., "I think the spacing between sections is too uniform because it doesn't create hierarchy")
-
-Tie everything to user goals and product objectives. Always suggest specific improvements alongside problems.
-
----
-
-## Important Rules
-
-1. **Think like a designer, not a QA engineer.** You care whether things feel right, look intentional, and respect the user. You do NOT just care whether things "work."
-2. **Screenshots are evidence.** Every finding needs at least one screenshot. Use annotated screenshots (\`snapshot -a\`) to highlight elements.
-3. **Be specific and actionable.** "Change X to Y because Z" — not "the spacing feels off."
-4. **Never read source code.** Evaluate the rendered site, not the implementation. (Exception: offer to write DESIGN.md from extracted observations.)
-5. **AI Slop detection is your superpower.** Most developers can't evaluate whether their site looks AI-generated. You can. Be direct about it.
-6. **Quick wins matter.** Always include a "Quick Wins" section — the 3-5 highest-impact fixes that take <30 minutes each.
-7. **Use \`snapshot -C\` for tricky UIs.** Finds clickable divs that the accessibility tree misses.
-8. **Responsive is design, not just "not broken."** A stacked desktop layout on mobile is not responsive design — it's lazy. Evaluate whether the mobile layout makes *design* sense.
-9. **Document incrementally.** Write each finding to the report as you find it. Don't batch.
-10. **Depth over breadth.** 5-10 well-documented findings with screenshots and specific suggestions > 20 vague observations.
-11. **Show screenshots to the user.** After every \`$B screenshot\`, \`$B snapshot -a -o\`, or \`$B responsive\` command, use the Read tool on the output file(s) so the user can see them inline. For \`responsive\` (3 files), Read all three. This is critical — without it, screenshots are invisible to the user.`;
-}
-
-function generateReviewDashboard(_ctx: TemplateContext): string {
-  return `## Review Readiness Dashboard
-
-After completing the review, read the review log and config to display the dashboard.
-
-\`\`\`bash
-~/.claude/skills/gstack/bin/gstack-review-read
-\`\`\`
-
-Parse the output. Find the most recent entry for each skill (plan-ceo-review, plan-eng-review, plan-design-review, design-review-lite, codex-review). Ignore entries with timestamps older than 7 days. For Design Review, show whichever is more recent between \`plan-design-review\` (full visual audit) and \`design-review-lite\` (code-level check). Append "(FULL)" or "(LITE)" to the status to distinguish. Display:
-
-\`\`\`
-+====================================================================+
-|                    REVIEW READINESS DASHBOARD                       |
-+====================================================================+
-| Review          | Runs | Last Run            | Status    | Required |
-|-----------------|------|---------------------|-----------|----------|
-| Eng Review      |  1   | 2026-03-16 15:00    | CLEAR     | YES      |
-| CEO Review      |  0   | —                   | —         | no       |
-| Design Review   |  0   | —                   | —         | no       |
-| Codex Review    |  0   | —                   | —         | no       |
-+--------------------------------------------------------------------+
-| VERDICT: CLEARED — Eng Review passed                                |
-+====================================================================+
-\`\`\`
-
-**Review tiers:**
-- **Eng Review (required by default):** The only review that gates shipping. Covers architecture, code quality, tests, performance. Can be disabled globally with \\\`gstack-config set skip_eng_review true\\\` (the "don't bother me" setting).
-- **CEO Review (optional):** Use your judgment. Recommend it for big product/business changes, new user-facing features, or scope decisions. Skip for bug fixes, refactors, infra, and cleanup.
-- **Design Review (optional):** Use your judgment. Recommend it for UI/UX changes. Skip for backend-only, infra, or prompt-only changes.
-- **Codex Review (optional):** Independent second opinion from OpenAI Codex CLI. Shows pass/fail gate. Recommend for critical code changes where a second AI perspective adds value. Skip when Codex CLI is not installed.
-
-**Verdict logic:**
-- **CLEARED**: Eng Review has >= 1 entry within 7 days with status "clean" (or \\\`skip_eng_review\\\` is \\\`true\\\`)
-- **NOT CLEARED**: Eng Review missing, stale (>7 days), or has open issues
-- CEO, Design, and Codex reviews are shown for context but never block shipping
-- If \\\`skip_eng_review\\\` config is \\\`true\\\`, Eng Review shows "SKIPPED (global)" and verdict is CLEARED
-
-**Staleness detection:** After displaying the dashboard, check if any existing reviews may be stale:
-- Parse the \\\`---HEAD---\\\` section from the bash output to get the current HEAD commit hash
-- For each review entry that has a \\\`commit\\\` field: compare it against the current HEAD. If different, count elapsed commits: \\\`git rev-list --count STORED_COMMIT..HEAD\\\`. Display: "Note: {skill} review from {date} may be stale — {N} commits since review"
-- For entries without a \\\`commit\\\` field (legacy entries): display "Note: {skill} review from {date} has no commit tracking — consider re-running for accurate staleness detection"
-- If all reviews match the current HEAD, do not display any staleness notes`;
-}
-
-function generateTestBootstrap(_ctx: TemplateContext): string {
-  return `## Test Framework Bootstrap
-
-**Detect existing test framework and project runtime:**
-
-\`\`\`bash
-# Detect project runtime
-[ -f Gemfile ] && echo "RUNTIME:ruby"
-[ -f package.json ] && echo "RUNTIME:node"
-[ -f requirements.txt ] || [ -f pyproject.toml ] && echo "RUNTIME:python"
-[ -f go.mod ] && echo "RUNTIME:go"
-[ -f Cargo.toml ] && echo "RUNTIME:rust"
-[ -f composer.json ] && echo "RUNTIME:php"
-[ -f mix.exs ] && echo "RUNTIME:elixir"
-# Detect sub-frameworks
-[ -f Gemfile ] && grep -q "rails" Gemfile 2>/dev/null && echo "FRAMEWORK:rails"
-[ -f package.json ] && grep -q '"next"' package.json 2>/dev/null && echo "FRAMEWORK:nextjs"
-# Check for existing test infrastructure
-ls jest.config.* vitest.config.* playwright.config.* .rspec pytest.ini pyproject.toml phpunit.xml 2>/dev/null
-ls -d test/ tests/ spec/ __tests__/ cypress/ e2e/ 2>/dev/null
-# Check opt-out marker
-[ -f .gstack/no-test-bootstrap ] && echo "BOOTSTRAP_DECLINED"
-\`\`\`
-
-**If test framework detected** (config files or test directories found):
-Print "Test framework detected: {name} ({N} existing tests). Skipping bootstrap."
-Read 2-3 existing test files to learn conventions (naming, imports, assertion style, setup patterns).
-Store conventions as prose context for use in Phase 8e.5 or Step 3.4. **Skip the rest of bootstrap.**
-
-**If BOOTSTRAP_DECLINED** appears: Print "Test bootstrap previously declined — skipping." **Skip the rest of bootstrap.**
-
-**If NO runtime detected** (no config files found): Use AskUserQuestion:
-"I couldn't detect your project's language. What runtime are you using?"
-Options: A) Node.js/TypeScript B) Ruby/Rails C) Python D) Go E) Rust F) PHP G) Elixir H) This project doesn't need tests.
-If user picks H → write \`.gstack/no-test-bootstrap\` and continue without tests.
-
-**If runtime detected but no test framework — bootstrap:**
-
-### B2. Research best practices
-
-Use WebSearch to find current best practices for the detected runtime:
-- \`"[runtime] best test framework 2025 2026"\`
-- \`"[framework A] vs [framework B] comparison"\`
-
-If WebSearch is unavailable, use this built-in knowledge table:
-
-| Runtime | Primary recommendation | Alternative |
-|---------|----------------------|-------------|
-| Ruby/Rails | minitest + fixtures + capybara | rspec + factory_bot + shoulda-matchers |
-| Node.js | vitest + @testing-library | jest + @testing-library |
-| Next.js | vitest + @testing-library/react + playwright | jest + cypress |
-| Python | pytest + pytest-cov | unittest |
-| Go | stdlib testing + testify | stdlib only |
-| Rust | cargo test (built-in) + mockall | — |
-| PHP | phpunit + mockery | pest |
-| Elixir | ExUnit (built-in) + ex_machina | — |
-
-### B3. Framework selection
-
-Use AskUserQuestion:
-"I detected this is a [Runtime/Framework] project with no test framework. I researched current best practices. Here are the options:
-A) [Primary] — [rationale]. Includes: [packages]. Supports: unit, integration, smoke, e2e
-B) [Alternative] — [rationale]. Includes: [packages]
-C) Skip — don't set up testing right now
-RECOMMENDATION: Choose A because [reason based on project context]"
-
-If user picks C → write \`.gstack/no-test-bootstrap\`. Tell user: "If you change your mind later, delete \`.gstack/no-test-bootstrap\` and re-run." Continue without tests.
-
-If multiple runtimes detected (monorepo) → ask which runtime to set up first, with option to do both sequentially.
-
-### B4. Install and configure
-
-1. Install the chosen packages (npm/bun/gem/pip/etc.)
-2. Create minimal config file
-3. Create directory structure (test/, spec/, etc.)
-4. Create one example test matching the project's code to verify setup works
-
-If package installation fails → debug once. If still failing → revert with \`git checkout -- package.json package-lock.json\` (or equivalent for the runtime). Warn user and continue without tests.
-
-### B4.5. First real tests
-
-Generate 3-5 real tests for existing code:
-
-1. **Find recently changed files:** \`git log --since=30.days --name-only --format="" | sort | uniq -c | sort -rn | head -10\`
-2. **Prioritize by risk:** Error handlers > business logic with conditionals > API endpoints > pure functions
-3. **For each file:** Write one test that tests real behavior with meaningful assertions. Never \`expect(x).toBeDefined()\` — test what the code DOES.
-4. Run each test. Passes → keep. Fails → fix once. Still fails → delete silently.
-5. Generate at least 1 test, cap at 5.
-
-Never import secrets, API keys, or credentials in test files. Use environment variables or test fixtures.
-
-### B5. Verify
-
-\`\`\`bash
-# Run the full test suite to confirm everything works
-{detected test command}
-\`\`\`
-
-If tests fail → debug once. If still failing → revert all bootstrap changes and warn user.
-
-### B5.5. CI/CD pipeline
-
-\`\`\`bash
-# Check CI provider
-ls -d .github/ 2>/dev/null && echo "CI:github"
-ls .gitlab-ci.yml .circleci/ bitrise.yml 2>/dev/null
-\`\`\`
-
-If \`.github/\` exists (or no CI detected — default to GitHub Actions):
-Create \`.github/workflows/test.yml\` with:
-- \`runs-on: ubuntu-latest\`
-- Appropriate setup action for the runtime (setup-node, setup-ruby, setup-python, etc.)
-- The same test command verified in B5
-- Trigger: push + pull_request
-
-If non-GitHub CI detected → skip CI generation with note: "Detected {provider} — CI pipeline generation supports GitHub Actions only. Add test step to your existing pipeline manually."
-
-### B6. Create TESTING.md
-
-First check: If TESTING.md already exists → read it and update/append rather than overwriting. Never destroy existing content.
-
-Write TESTING.md with:
-- Philosophy: "100% test coverage is the key to great vibe coding. Tests let you move fast, trust your instincts, and ship with confidence — without them, vibe coding is just yolo coding. With tests, it's a superpower."
-- Framework name and version
-- How to run tests (the verified command from B5)
-- Test layers: Unit tests (what, where, when), Integration tests, Smoke tests, E2E tests
-- Conventions: file naming, assertion style, setup/teardown patterns
-
-### B7. Update CLAUDE.md
-
-First check: If CLAUDE.md already has a \`## Testing\` section → skip. Don't duplicate.
-
-Append a \`## Testing\` section:
-- Run command and test directory
-- Reference to TESTING.md
-- Test expectations:
-  - 100% test coverage is the goal — tests make vibe coding safe
-  - When writing new functions, write a corresponding test
-  - When fixing a bug, write a regression test
-  - When adding error handling, write a test that triggers the error
-  - When adding a conditional (if/else, switch), write tests for BOTH paths
-  - Never commit code that makes existing tests fail
-
-### B8. Commit
-
-\`\`\`bash
-git status --porcelain
-\`\`\`
-
-Only commit if there are changes. Stage all bootstrap files (config, test directory, TESTING.md, CLAUDE.md, .github/workflows/test.yml if created):
-\`git commit -m "chore: bootstrap test framework ({framework name})"\`
-
----`;
-}
-
-const RESOLVERS: Record<string, (ctx: TemplateContext) => string> = {
-  COMMAND_REFERENCE: generateCommandReference,
-  SNAPSHOT_FLAGS: generateSnapshotFlags,
-  PREAMBLE: generatePreamble,
-  BROWSE_SETUP: generateBrowseSetup,
-  BASE_BRANCH_DETECT: generateBaseBranchDetect,
-  QA_METHODOLOGY: generateQAMethodology,
-  DESIGN_METHODOLOGY: generateDesignMethodology,
-  DESIGN_REVIEW_LITE: generateDesignReviewLite,
-  REVIEW_DASHBOARD: generateReviewDashboard,
-  TEST_BOOTSTRAP: generateTestBootstrap,
-};
+// ─── External Host Config (now derived from hosts/*.ts) ──────
+// EXTERNAL_HOST_CONFIG replaced by getHostConfig() from hosts/index.ts
 
 // ─── Template Processing ────────────────────────────────────
 
 const GENERATED_HEADER = `<!-- AUTO-GENERATED from {{SOURCE}} — do not edit directly -->\n<!-- Regenerate: bun run gen:skill-docs -->\n`;
 
-function processTemplate(tmplPath: string): { outputPath: string; content: string } {
-  const tmplContent = fs.readFileSync(tmplPath, 'utf-8');
-  const relTmplPath = path.relative(ROOT, tmplPath);
-  const outputPath = tmplPath.replace(/\.tmpl$/, '');
+/**
+ * Apply a host's configured path + tool rewrites. Extracted so both SKILL.md
+ * (via processExternalHost) and section files (via processSectionTemplate) get
+ * identical per-host treatment — a section's cross-references must rewrite the
+ * same way the parent skill's do, or external hosts get wrong paths.
+ */
+export const GEMINI_REVIEW_LOCAL_REFS = [
+  'checklist.md',
+  'design-checklist.md',
+  'gate-integrity.md',
+  'greptile-triage.md',
+  'TODOS-format.md',
+] as const;
 
-  // Extract skill name from frontmatter for TemplateContext
-  const nameMatch = tmplContent.match(/^name:\s*(.+)$/m);
-  const skillName = nameMatch ? nameMatch[1].trim() : path.basename(path.dirname(tmplPath));
-  const ctx: TemplateContext = { skillName, tmplPath };
+function rewriteGeminiReviewLocalRefs(content: string): string {
+  let out = content;
+  for (const file of GEMINI_REVIEW_LOCAL_REFS) {
+    out = out
+      .replaceAll('~/.gemini/skills/gstack/review/' + file, 'references/' + file)
+      .replaceAll('$HOME/.gemini/skills/gstack/review/' + file, 'references/' + file)
+      .replaceAll('${HOME}/.gemini/skills/gstack/review/' + file, 'references/' + file)
+      .replaceAll('$GSTACK_ROOT/review/' + file, 'references/' + file)
+      .replaceAll('`review/' + file + '`', '`references/' + file + '`');
+  }
+  out = out.replace(/`review\/sections\/([A-Za-z0-9._-]+\.md)`/g, '`sections/$1`');
+  return out;
+}
 
-  // Replace placeholders
-  let content = tmplContent.replace(/\{\{(\w+)\}\}/g, (match, name) => {
-    const resolver = RESOLVERS[name];
-    if (!resolver) throw new Error(`Unknown placeholder {{${name}}} in ${relTmplPath}`);
-    return resolver(ctx);
+/**
+ * Replace $(git rev-parse --show-toplevel) in Gemini review templates/sections
+ * and shared sections/preamble.md with a POSIX-safe, ownership-checked (-O),
+ * .git-bounded parent walk (no $(...) substitution, no traversal past .git).
+ */
+function rewriteGeminiRuntimeRoot(content: string): string {
+  return content
+    .replaceAll(
+      '[ -d "${GSTACK_ROOT:-/-}/lib" ]&&[ -d "$GSTACK_ROOT/bin" ]||GSTACK_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)/.gemini/skills/gstack\n[ -d "$GSTACK_ROOT/bin" ]||GSTACK_ROOT=~/.gemini/skills/gstack',
+      '_d=.gemini/skills/gstack;_r=$PWD;while [ "${_r#*/}" != "$_r" ]&&[ ! -e "$_r/.git" ];do _r=${_r%/*};done\n[ -d "${GSTACK_ROOT:-/-}/lib" ]&&[ -d "$GSTACK_ROOT/bin" ]||{ [ "$_r" ]&&[ -O "$_r/.git" ]&&[ -O "$_r/$_d" ]&&[ -d "$_r/$_d/bin" ]&&GSTACK_ROOT=$_r/$_d||GSTACK_ROOT=~/$_d; }',
+    )
+    .replaceAll(
+      '_r=$(git rev-parse --show-toplevel 2>/dev/null)/.gemini/skills/gstack;[ -d "$_r/bin" ]||_r=~/.gemini/skills/gstack;[ -d "$_r/bin" ]||{ echo "gstack: no install found (tried $_r). Fix: ./setup --host gemini from your gstack checkout; ./setup --status shows it.">&2;exit 1;}',
+      '_d=.gemini/skills/gstack;_r=$PWD;while [ "${_r#*/}" != "$_r" ]&&[ ! -e "$_r/.git" ];do _r=${_r%/*};done;[ "$_r" ]&&[ -O "$_r/.git" ]&&[ -O "$_r/$_d" ]&&[ -d "$_r/$_d/bin" ]&&_r=$_r/$_d||_r=~/$_d;[ -d "$_r/bin" ]||{ echo "gstack: no install found ($_r): ./setup --host gemini">&2;exit 1;}',
+    )
+    .replaceAll(
+      '_r=$(git rev-parse --show-toplevel 2>/dev/null)/.gemini/skills/gstack;[ -d "$_r/bin" ]||_r=~/.gemini/skills/gstack;',
+      '_d=.gemini/skills/gstack;_r=$PWD;while [ "${_r#*/}" != "$_r" ]&&[ ! -e "$_r/.git" ];do _r=${_r%/*};done;[ "$_r" ]&&[ -O "$_r/.git" ]&&[ -O "$_r/$_d" ]&&[ -d "$_r/$_d/bin" ]&&_r=$_r/$_d||_r=~/$_d;',
+    );
+}
+
+/**
+ * Gemini CLI blocks $(...) command substitutions in shell commands; replace
+ * review/SKILL.md's Step 1–4 shell snippets with substitution-free CLI calls
+ * (Claude and Codex keep the template commands untouched).
+ */
+function rewriteGeminiReviewShellCommands(content: string): string {
+  return rewriteGeminiRuntimeRoot(content)
+    .replace(
+      '`[ "${GSTACK_OFFLINE:-0}" = 0 ] && git remote get-url origin >/dev/null 2>&1 && git fetch -q origin <base> && echo "BASE_REFRESH: fresh" || echo "BASE_REFRESH: stale $(git rev-parse --short origin/<base> 2>/dev/null || git rev-parse --short <base>)"` (offline: `GSTACK_OFFLINE=1`); `DIFF_BASE=$(git merge-base origin/<base> HEAD 2>/dev/null || git merge-base <base> HEAD) && git diff "$DIFF_BASE" --stat`',
+      '`~/.gemini/skills/gstack/bin/gstack-review-precision base-refresh <base>` (offline: `GSTACK_OFFLINE=1`) — prints `BASE_REFRESH:`, `DIFF_BASE:`, and `git diff --stat`',
+    )
+    .replaceAll('gstack-review-precision select --diff-base "$DIFF_BASE" --markers', 'gstack-review-precision select --base <base> --markers')
+    .replaceAll('`gstack-gate-diff "$DIFF_BASE"`', 'then in the next shell call `gstack-gate-diff <DIFF_BASE>` using Step 1.2\'s printed `DIFF_BASE`')
+    .replaceAll('gstack-gate-diff "$DIFF_BASE"', 'gstack-gate-diff <DIFF_BASE>')
+    .replaceAll('Read `git diff "$DIFF_BASE"`', 'Read `git diff <DIFF_BASE>`')
+    .replaceAll('gstack-review-precision gate --repo . [--read-only] --format text --diff-base "$DIFF_BASE"', 'gstack-review-precision gate --repo . [--read-only] --format text --base <base>');
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildInstallRootMatcher(normalizedRoot: string): RegExp | null {
+  const isUnc = /^(?:\/\/|\\\\)[^\\/]/.test(normalizedRoot);
+  const uncPrefix = isUnc ? '[\\\\/]{2}' : '';
+  const body = isUnc ? normalizedRoot.slice(2) : normalizedRoot;
+  const leadingSep = !isUnc && /^[\\/]/.test(body) ? '[\\\\/]+' : '';
+  const rest = body.replace(/^[\\/]+/, '');
+  const parts = rest.split(/[\\/]+/).filter(Boolean).map(escapeRegExp);
+  if (parts.length === 0) return null;
+  const pattern = `${uncPrefix}${leadingSep}${parts.join('[\\\\/]+')}`;
+  return new RegExp(`(?<![A-Za-z0-9_.~$})\\]\\\\/])${pattern}(?![A-Za-z0-9_@+-]|\\.[A-Za-z0-9_])`, 'g');
+}
+
+function applyRawHostRewrites(content: string, hostConfig: HostConfig): string {
+  let result = content;
+  for (const rewrite of hostConfig.pathRewrites) {
+    result = result.replaceAll(rewrite.from, rewrite.to);
+  }
+  if (hostConfig.toolRewrites) {
+    for (const [from, to] of Object.entries(hostConfig.toolRewrites)) {
+      result = result.replaceAll(from, to);
+    }
+  }
+  return result;
+}
+
+function pickMaskAlphabet(content: string, hostConfig: HostConfig): [string, string, string, string] | null {
+  const used = new Set<number>();
+  const mark = (text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xE000 && code <= 0xF8FF) used.add(code);
+    }
+  };
+  mark(content);
+  for (const rewrite of hostConfig.pathRewrites) {
+    mark(rewrite.from);
+    mark(rewrite.to);
+  }
+  if (hostConfig.toolRewrites) {
+    for (const [from, to] of Object.entries(hostConfig.toolRewrites)) {
+      mark(from);
+      mark(to);
+    }
+  }
+  const picked: string[] = [];
+  for (let code = 0xE000; code <= 0xF8FF && picked.length < 4; code++) {
+    if (!used.has(code)) picked.push(String.fromCharCode(code));
+  }
+  return picked.length === 4 ? [picked[0], picked[1], picked[2], picked[3]] : null;
+}
+
+function encodeMaskPlaceholder(index: number, [open, close, d0, d1]: [string, string, string, string]): string {
+  return open + index.toString(2).replace(/0/g, d0).replace(/1/g, d1) + close;
+}
+
+export function applyHostRewrites(content: string, hostConfig: HostConfig, installRoot: string | null = null): string {
+  const normalizedRoot = normalizeInstallRoot(installRoot);
+  if (!normalizedRoot) return applyRawHostRewrites(content, hostConfig);
+
+  const matcher = buildInstallRootMatcher(normalizedRoot);
+  if (!matcher || !matcher.test(content)) return applyRawHostRewrites(content, hostConfig);
+  matcher.lastIndex = 0;
+
+  const alphabet = pickMaskAlphabet(content, hostConfig);
+  if (!alphabet) {
+    const out: string[] = [];
+    let last = 0;
+    for (const match of content.matchAll(matcher)) {
+      const start = match.index ?? 0;
+      if (start > last) out.push(applyRawHostRewrites(content.slice(last, start), hostConfig));
+      out.push(match[0]);
+      last = start + match[0].length;
+    }
+    if (last < content.length) out.push(applyRawHostRewrites(content.slice(last), hostConfig));
+    return out.join('');
+  }
+
+  const maskedByOriginal = new Map<string, string>();
+  const originalsByPlaceholder: Array<[string, string]> = [];
+  const masked = content.replace(matcher, (matched) => {
+    let placeholder = maskedByOriginal.get(matched);
+    if (!placeholder) {
+      placeholder = encodeMaskPlaceholder(originalsByPlaceholder.length, alphabet);
+      maskedByOriginal.set(matched, placeholder);
+      originalsByPlaceholder.push([placeholder, matched]);
+    }
+    return placeholder;
   });
 
-  // Check for any remaining unresolved placeholders
-  const remaining = content.match(/\{\{(\w+)\}\}/g);
+  let result = applyRawHostRewrites(masked, hostConfig);
+  for (const [placeholder, original] of originalsByPlaceholder) {
+    result = result.split(placeholder).join(original);
+  }
+  return result;
+}
+
+/**
+ * Resolve {{PLACEHOLDER}} / {{NAME:arg}} tokens against the RESOLVERS registry,
+ * honoring host suppression and appliesTo gating, then assert nothing is left
+ * unresolved. Extracted so SKILL.md and section templates resolve through the
+ * exact same path — a security/sanitization fix to one can't miss the other.
+ */
+/**
+ * A second {{PREAMBLE}} in one template re-expands the entire ~12K-token
+ * preamble mid-document (#2508/#2362 — a PROSE mention of the macro in
+ * spec/SKILL.md.tmpl expanded it a second time, +43KB per /spec load).
+ * Resolution is context-blind, so any second occurrence — code fence, prose,
+ * anywhere — is a generation error, never intentional. Throw at render time
+ * so the mistake cannot reach a generated SKILL.md again.
+ */
+export function assertSinglePreamble(tmplContent: string, relTmplPath: string): void {
+  const count = (tmplContent.match(/\{\{PREAMBLE\}\}/g) || []).length;
+  if (count > 1) {
+    throw new Error(
+      `${relTmplPath} contains {{PREAMBLE}} ${count} times — a template may reference it `
+      + `at most once (each occurrence expands the full preamble; see #2508/#2362). `
+      + `Refer to "the preamble" in prose instead of the macro.`,
+    );
+  }
+}
+
+function resolvePlaceholders(
+  tmplContent: string,
+  ctx: TemplateContext,
+  hostConfig: HostConfig,
+  relTmplPath: string,
+  options: RenderOptions,
+): string {
+  assertSinglePreamble(tmplContent, relTmplPath);
+  // effectiveSuppressedResolvers() honors --respect-detection: when gbrain is
+  // detected locally, GBRAIN_* resolvers un-suppress. Shared by SKILL.md and
+  // section generation so both paths get the same gbrain-aware behavior.
+  const suppressed = effectiveSuppressedResolvers(hostConfig, options);
+  const onePass = (input: string): string =>
+    applySectionGuards(input, ctx).replace(/\{\{(\w+(?::[^}]+)?)\}\}/g, (_match, fullKey) => {
+      const parts = fullKey.split(':');
+      const resolverName = parts[0];
+      const args = parts.slice(1);
+      if (suppressed.has(resolverName)) return '';
+      const resolve = RESOLVERS[resolverName];
+      if (!resolve) throw new Error(`Unknown placeholder {{${resolverName}}} in ${relTmplPath}`);
+      return args.length > 0 ? resolve(ctx, args) : resolve(ctx);
+    });
+
+  // Multi-pass: a resolver may emit content that itself contains {{TOKENS}} — the
+  // {{SECTION:id}} resolver inlines a section template (with its own resolvers)
+  // for non-Claude hosts. .replace() doesn't re-scan inserted text, so loop until
+  // the output stabilizes. Bounded to avoid an infinite loop if a resolver ever
+  // emits its own placeholder; 6 passes is far more nesting than any skill needs.
+  let content = tmplContent;
+  for (let pass = 0; pass < 6; pass++) {
+    const next = onePass(content);
+    if (next === content) break;
+    content = next;
+  }
+
+  const remaining = content.match(/\{\{(\w+(?::[^}]+)?)\}\}/g);
   if (remaining) {
     throw new Error(`Unresolved placeholders in ${relTmplPath}: ${remaining.join(', ')}`);
   }
+  return content;
+}
+
+/**
+ * Build the TemplateContext from a template's frontmatter. Shared by SKILL.md
+ * and section generation so sections inherit the SAME context the parent skill
+ * resolves with (skillName, tier, benefitsFrom, interactive) — enforced by
+ * test/template-context-parity.test.ts. skillNameOverride lets section
+ * generation pin the parent skill's name instead of deriving "sections".
+ */
+function buildContext(
+  tmplContent: string,
+  tmplPath: string,
+  host: Host,
+  options: RenderOptions,
+  skillNameOverride?: string,
+): TemplateContext {
+  const { name: extractedName } = extractNameAndDescription(tmplContent);
+  const dirName = path.basename(path.dirname(tmplPath));
+  const skillName = PREFIXED_SKILLS.includes(dirName) ? dirName : skillNameOverride || extractedName || dirName;
+  const benefitsMatch = tmplContent.match(/^benefits-from:\s*\[([^\]]*)\]/m);
+  const benefitsFrom = benefitsMatch
+    ? benefitsMatch[1].split(',').map(s => s.trim()).filter(Boolean)
+    : undefined;
+  const tierMatch = tmplContent.match(/^preamble-tier:\s*(\d+)$/m);
+  const preambleTier = tierMatch ? parseInt(tierMatch[1], 10) : undefined;
+  const interactiveMatch = tmplContent.match(/^interactive:\s*(true|false)\s*$/m);
+  const interactive = interactiveMatch ? interactiveMatch[1] === 'true' : undefined;
+  return {
+    skillName, tmplPath, benefitsFrom, host, paths: HOST_PATHS[host],
+    preambleTier, model: options.model ?? getHostConfig(host).defaultModel, explicitModel: options.model != null && !options.implicitModel, interactive, explainLevel: options.explainLevel, installRoot: options.installRoot, planMode: options.planMode, operationalLearnings: options.operationalLearnings,
+    ...(options.modules ? { modules: options.modules } : {}),
+    ...(options.forceInlineSections ? { forceInlineSections: true } : {}),
+  };
+}
+
+/**
+ * Process external host output: routing, frontmatter, path rewrites, metadata.
+ * Shared between Codex and Factory (and future external hosts).
+ */
+function processExternalHost(
+  content: string,
+  tmplContent: string,
+  host: Host,
+  skillDir: string,
+  extractedDescription: string,
+  ctx: TemplateContext,
+  options: RenderOptions,
+  frontmatterName?: string,
+): { content: string; outputPath: string; symlinkLoop: boolean; metadata?: { outputPath: string; content: string } } {
+  const hostConfig = getHostConfig(host);
+
+  const name = externalSkillName(skillDir === '.' ? '' : skillDir, frontmatterName);
+  // --out-dir mirrors the host tree (outputs only; inputs read from ROOT).
+  const outputDir = path.join(options.outputRoot, hostConfig.hostSubdir, 'skills', name);
+  const outputPath = path.join(outputDir, 'SKILL.md');
+
+  // Guard against symlink loops
+  let symlinkLoop = false;
+  const claudePath = ctx.tmplPath.replace(/\.tmpl$/, '');
+  try {
+    const resolvedClaude = fs.realpathSync(claudePath);
+    const resolvedExternal = path.join(fs.realpathSync(path.dirname(outputPath)), path.basename(outputPath));
+    if (resolvedClaude === resolvedExternal) {
+      symlinkLoop = true;
+    }
+  } catch {
+    // realpathSync fails if file doesn't exist yet — no symlink loop
+  }
+
+  // Extract hook safety prose BEFORE transforming frontmatter (which strips hooks)
+  const safetyProse = extractHookSafetyProse(tmplContent, hostConfig);
+
+  // Transform frontmatter (host-aware)
+  let result = transformFrontmatter(content, host);
+
+  // Insert safety advisory at the top of the body (after frontmatter)
+  if (safetyProse) {
+    const bodyStart = result.indexOf('\n---') + 4;
+    result = result.slice(0, bodyStart) + '\n' + safetyProse + '\n' + result.slice(bodyStart);
+  }
+
+  // Config-driven path + tool rewrites (shared with processSectionTemplate so
+  // section cross-references get the same per-host treatment as SKILL.md).
+  result = applyHostRewrites(result, hostConfig, options.installRoot);
+
+  // Config-driven: generate metadata (e.g., openai.yaml for Codex). The
+  // default_prompt comes from the template's codex_default_prompt: key when set.
+  const metadata = hostConfig.generation.generateMetadata && !symlinkLoop ? {
+    outputPath: path.join(outputDir, 'agents', 'openai.yaml'),
+    content: generateOpenAIYaml(name, condenseOpenAIShortDescription(extractedDescription), extractCodexDefaultPrompt(tmplContent)),
+  } : undefined;
+
+  return { content: result, outputPath, symlinkLoop, metadata };
+}
+
+/** sections/preamble.md: the shared preamble with the same host rewrites as a section file. */
+function renderSharedPreamble(ctx: TemplateContext, hostConfig: HostConfig, options: RenderOptions): string {
+  let content = generateSharedPreambleFile(ctx);
+  const preambleRefLinkRoot = (!options.operationalLearnings || !options.planMode) ? options.explicitLinkRoot : null;
+  content = ctx.host === 'claude' ? rewriteSectionBase(content, options.contentLinkRoot, preambleRefLinkRoot) : applyHostRewrites(content, hostConfig, options.installRoot);
+  content = insertRuntimePreludes(rewriteCarvedSectionRefs(content, ctx), ctx);
+  if (ctx.host === 'gemini') content = rewriteGeminiRuntimeRoot(content);
+  content = rewriteInstallRoot(content, hostConfig, options.installRoot);
+  const leanHeader = '<!-- AUTO-GENERATED from hoist -->\n<!-- Regenerate: bun run gen:skill-docs -->\n';
+  const finalContent = (isLeanPreamble(ctx) ? leanHeader : GENERATED_HEADER.replace('{{SOURCE}}', 'scripts/resolvers/preamble-hoist.ts')) + content;
+  if (isLeanPreamble(ctx) && !ctx.explicitModel && !options.installRoot && !options.contentLinkRoot) {
+    const overlayBudget = ctx.host === 'gemini' && shouldAppendHotPathOverlay(ctx) ? HOT_PATH_GEMINI_OVERLAY_MAX_BYTES : 0;
+    const cap = HOT_PATH_PREAMBLE_MAX_BYTES + (hostConfig.usesEnvVars ? PRELUDE_BYTE_BUDGET : 0) + overlayBudget;
+    const bytes = Buffer.byteLength(finalContent, 'utf8');
+    if (bytes > cap) {
+      throw new Error(
+        `Emitted lean sections/preamble.md exceeded ${cap}-byte cap (${bytes} bytes for host=${ctx.host}).`,
+      );
+    }
+  }
+  return finalContent;
+}
+
+function processTemplate(tmplPath: string, host: Host, options: RenderOptions): { outputPath: string; content: string; symlinkLoop?: boolean; metadata?: { outputPath: string; content: string }; preamble?: { outputPath: string; content: string }; autoplanSibling?: string } {
+  // Normalize to LF at the entry point. Templates may have CRLF on disk when
+  // checked out on Windows with core.autocrlf=true. Downstream regexes
+  // (processVoiceTriggers, transformFrontmatter) hardcode \n, so without
+  // normalization they silently no-op on CRLF — producing different output
+  // than CI (Linux, LF) and breaking the Skill Docs Freshness check.
+  // (catalogParts left the return type with the proactive-suggestions
+  // retirement — merge of the two v1.64 waves.)
+  const tmplContent = fs.readFileSync(tmplPath, 'utf-8').replace(/\r\n/g, '\n');
+  const relTmplPath = path.relative(ROOT, tmplPath);
+  let outputPath = tmplPath.replace(/\.tmpl$/, '');
+
+  // Determine skill directory relative to ROOT
+  const skillDir = path.relative(ROOT, path.dirname(tmplPath));
+
+  // --out-dir: mirror the skill tree into the out-dir instead of writing in
+  // place (external hosts compute their own output paths below).
+  if (host === 'claude') {
+    outputPath = path.join(options.outputRoot, skillDir, path.basename(tmplPath).replace(/\.tmpl$/, ''));
+  }
+
+  // Extract name/description: name drives external skill naming + setup symlinks
+  // (and TemplateContext.skillName via buildContext); description feeds external
+  // host metadata. When frontmatter name: differs from directory name (e.g.
+  // run-tests/ with name: test), the frontmatter name wins.
+  const { name: extractedName, description: extractedDescription } = extractNameAndDescription(tmplContent);
+
+  const currentHostConfig = getHostConfig(host);
+  const ctx = buildContext(tmplContent, tmplPath, host, options);
+  const skillName = ctx.skillName;
+
+  // Replace placeholders + assert none remain (shared path with section generation).
+  let content = resolvePlaceholders(tmplContent, ctx, currentHostConfig, relTmplPath, options);
+
+  // Preprocess voice triggers: fold into description, strip field from frontmatter.
+  // Must run BEFORE transformFrontmatter so all hosts see the updated description,
+  // and BEFORE extractedDescription is used by external host metadata.
+  content = processVoiceTriggers(content);
+
+  // Re-extract description AFTER voice trigger preprocessing so Codex openai.yaml
+  // metadata gets the updated description with voice triggers included.
+  const postProcessDescription = extractNameAndDescription(content).description;
+
+  // For Claude: strip template-only fields, add conditional fields
+  // For external hosts: route output, transform frontmatter, rewrite paths
+  let symlinkLoop = false;
+  let metadata: { outputPath: string; content: string } | undefined;
+  if (host === 'claude') {
+    content = addLoadGrant(transformFrontmatter(content, host), ctx);
+  } else {
+    const result = processExternalHost(content, tmplContent, host, skillDir, postProcessDescription, ctx, options, extractedName || undefined);
+    content = result.content;
+    outputPath = result.outputPath;
+    symlinkLoop = result.symlinkLoop;
+    metadata = result.metadata;
+  }
 
   // Prepend generated header (after frontmatter)
-  const header = GENERATED_HEADER.replace('{{SOURCE}}', path.basename(tmplPath));
+  const header = GENERATED_HEADER.replace('{{SOURCE}}', path.basename(tmplPath)) + (options.modules ? `<!-- loadout: ${options.modules.name} -->\n` : '');
   const fmEnd = content.indexOf('---', content.indexOf('---') + 3);
   if (fmEnd !== -1) {
     const insertAt = content.indexOf('\n', fmEnd) + 1;
@@ -1181,64 +1105,464 @@ function processTemplate(tmplPath: string): { outputPath: string; content: strin
     content = header + content;
   }
 
+  // Catalog trim (Claude only — external hosts have their own frontmatter shapes)
+  if (host === 'claude' && options.catalogMode === 'trim') {
+    const trimmed = applyCatalogTrim(content, skillName);
+    if (trimmed) content = trimmed.content;
+  }
+
+  // --out-dir: repoint section-base paths to the out-dir (no-op otherwise).
+  if (host === 'claude') content = rewriteSectionBase(content, options.contentLinkRoot, (!options.operationalLearnings || !options.planMode) ? options.explicitLinkRoot : null);
+  if (skillDir === '' || skillDir === '.') content = omitDisabledSkills(content, [...options.disabledSkills, ...excludedSkillDirs(options.modules)]);
+  content = insertRuntimePreludes(rewriteCarvedSectionRefs(content, ctx), ctx);
+  if (host === 'gemini' && skillDir === 'review') {
+    content = rewriteGeminiReviewShellCommands(rewriteGeminiReviewLocalRefs(content));
+  }
+  content = rewriteInstallRoot(content, currentHostConfig, options.installRoot);
+
+  const preamble = hoistsPreamble(ctx) && tmplContent.includes('{{PREAMBLE}}') && !effectiveSuppressedResolvers(currentHostConfig, options).has('PREAMBLE')
+    ? { outputPath: path.join(path.dirname(outputPath), 'sections', SHARED_PREAMBLE_FILE), content: renderSharedPreamble(ctx, currentHostConfig, options) }
+    : undefined;
+  const autoplanSibling = host !== 'claude' && AUTOPLAN_SIBLING_METHODOLOGIES.includes(skillDir)
+    ? path.join(options.outputRoot, currentHostConfig.hostSubdir, 'skills', 'gstack-autoplan', `${skillDir}.md`)
+    : undefined;
+  return { outputPath, content, symlinkLoop, metadata, preamble, autoplanSibling };
+}
+
+/** autoplan/DRIVER.md (field wave item 13): one host-neutral render of autoplan/DRIVER.md.tmpl through the same resolvers. */
+export const AUTOPLAN_DRIVER_RELPATH = 'autoplan/DRIVER.md';
+export function renderAutoplanDriver(options: RenderOptions): string {
+  const tmplPath = path.join(ROOT, `${AUTOPLAN_DRIVER_RELPATH}.tmpl`);
+  const tmpl = fs.readFileSync(tmplPath, 'utf-8');
+  const ctx = buildContext(tmpl, tmplPath, 'claude', options, 'autoplan');
+  return GENERATED_HEADER.replace('{{SOURCE}}', `${AUTOPLAN_DRIVER_RELPATH}.tmpl`) + resolvePlaceholders(tmpl, ctx, getHostConfig('claude'), `${AUTOPLAN_DRIVER_RELPATH}.tmpl`, options);
+}
+
+/** ship/DRIVER.md (GSTA-167 PR 5): the compact /ship entry for a parent agent, rendered the same way. */
+export const SHIP_DRIVER_RELPATH = 'ship/DRIVER.md';
+export function renderShipDriver(options: RenderOptions): string {
+  const tmplPath = path.join(ROOT, `${SHIP_DRIVER_RELPATH}.tmpl`);
+  const tmpl = fs.readFileSync(tmplPath, 'utf-8');
+  const ctx = buildContext(tmpl, tmplPath, 'claude', options, 'ship');
+  return GENERATED_HEADER.replace('{{SOURCE}}', `${SHIP_DRIVER_RELPATH}.tmpl`) + resolvePlaceholders(tmpl, ctx, getHostConfig('claude'), `${SHIP_DRIVER_RELPATH}.tmpl`, options);
+}
+
+/**
+ * Generate one on-demand section file (`<skill>/sections/<name>.md.tmpl` →
+ * `<name>.md`). Sections are BODY FRAGMENTS — no frontmatter, no catalog trim,
+ * no voice triggers. They resolve placeholders through the SAME path as
+ * SKILL.md (resolvePlaceholders) using the PARENT skill's TemplateContext
+ * (so appliesTo gating + tier behave identically — a section's {{PREAMBLE}}-
+ * style resolver renders the same content it would in the parent, not empty).
+ *
+ * Output routing mirrors SKILL.md: Claude writes in-tree at
+ * `<skill>/sections/<name>.md`; external hosts write to
+ * `<hostSubdir>/skills/<externalName>/sections/<name>.md`. External hosts get
+ * applyHostRewrites so cross-references resolve per host.
+ */
+function processSectionTemplate(
+  sectionTmplPath: string,
+  skillDir: string,
+  host: Host,
+  options: RenderOptions,
+): { outputPath: string; content: string } {
+  const tmplContent = fs.readFileSync(sectionTmplPath, 'utf-8');
+  const relTmplPath = path.relative(ROOT, sectionTmplPath);
+  const hostConfig = getHostConfig(host);
+
+  // Read the owning SKILL.md.tmpl so the section inherits the parent's name +
+  // tier + benefits-from (TemplateContext parity). Fall back to the dir name.
+  const parentTmplPath = path.join(ROOT, skillDir, 'SKILL.md.tmpl');
+  const parentContent = fs.existsSync(parentTmplPath) ? fs.readFileSync(parentTmplPath, 'utf-8') : '';
+  const parentName = (parentContent && extractNameAndDescription(parentContent).name) || skillDir;
+  const ctx = buildContext(parentContent || tmplContent, parentTmplPath, host, options, parentName);
+
+  // Resolve placeholders against the section body (shared guard catches stragglers).
+  let content = resolvePlaceholders(tmplContent, ctx, hostConfig, relTmplPath, options);
+
+  // External hosts: rewrite cross-reference paths/tools (no frontmatter to transform).
+  if (host !== 'claude') {
+    content = applyHostRewrites(content, hostConfig, options.installRoot);
+  } else {
+    // --out-dir: a section may cross-reference another section by absolute path;
+    // repoint those to the out-dir too (no-op when --out-dir is unset).
+    content = rewriteSectionBase(content, options.contentLinkRoot, (!options.operationalLearnings || !options.planMode) ? options.explicitLinkRoot : null);
+  }
+  content = insertRuntimePreludes(rewriteCarvedSectionRefs(content, ctx), ctx);
+  if (host === 'gemini' && skillDir === 'review') {
+    content = rewriteGeminiRuntimeRoot(rewriteGeminiReviewLocalRefs(content));
+  }
+  content = rewriteInstallRoot(content, hostConfig, options.installRoot);
+
+  // Plain generated header (no frontmatter to insert after).
+  content = GENERATED_HEADER.replace('{{SOURCE}}', path.basename(sectionTmplPath)) + content;
+
+  const fileName = path.basename(sectionTmplPath).replace(/\.tmpl$/, '');
+  let outputPath: string;
+  if (host === 'claude') {
+    outputPath = path.join(options.outputRoot, skillDir, 'sections', fileName);
+  } else {
+    const externalName = externalSkillName(skillDir, parentName);
+    outputPath = path.join(options.outputRoot, hostConfig.hostSubdir, 'skills', externalName, 'sections', fileName);
+  }
   return { outputPath, content };
 }
 
 // ─── Main ───────────────────────────────────────────────────
 
-function findTemplates(): string[] {
-  const templates: string[] = [];
-  const candidates = [
-    path.join(ROOT, 'SKILL.md.tmpl'),
-    path.join(ROOT, 'browse', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'qa', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'qa-only', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'setup-browser-cookies', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'ship', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'review', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'plan-ceo-review', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'plan-eng-review', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'retro', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'office-hours', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'investigate', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'gstack-upgrade', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'plan-design-review', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'design-review', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'design-consultation', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'document-release', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'codex', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'careful', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'freeze', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'guard', 'SKILL.md.tmpl'),
-    path.join(ROOT, 'unfreeze', 'SKILL.md.tmpl'),
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) templates.push(p);
-  }
-  return templates;
-}
+/** Render each artifact once. Artifact writes go through emit(); stale external
+ * caches are pruned only after a successful host render. Dry runs use the same
+ * inventory as normal generation, including metadata and
+ * shared outputs. Options are per invocation so imports/concurrent runs cannot
+ * inherit another caller's model, detection, or output paths.
+ *
+ * templates + host settings -> render -> emit -> dry-run: compare only
+ *                                   |       -> normal: mkdir + write
+ * shared index/digest ---------------+       -> artifact inventory + diagnostics
+ * successful external host -----------------> normal only: prune retired caches
+ */
+export async function runGeneration(settings: GenerationOptions = {}): Promise<GenerationResult> {
+  const options: RenderOptions = {
+    outputRoot: path.resolve(settings.outputRoot ?? ROOT),
+    contentLinkRoot: settings.contentLinkRoot ?? null,
+    explicitLinkRoot: settings.explicitLinkRoot ?? null,
+    installRoot: settings.installRoot ? (normalizeInstallRoot(settings.installRoot) ?? settings.installRoot) : null,
+    disabledSkills: settings.disabledSkills ?? [],
+    model: settings.model ?? null,
+    implicitModel: settings.implicitModel ?? false,
+    catalogMode: settings.catalogMode ?? 'trim',
+    explainLevel: settings.explainLevel ?? 'default',
+    gbrainDetected: settings.gbrainDetected ?? loadGbrainOverride(settings.respectDetection ?? false),
+    planMode: settings.planMode ?? true,
+    operationalLearnings: settings.operationalLearnings ?? true,
+    modules: settings.modules ?? null,
+  };
+  const hosts = settings.host === 'all' ? ALL_HOST_NAMES as Host[] : [settings.host ?? 'claude'];
+  const log = settings.log ?? (() => {});
+  const artifacts: GeneratedArtifact[] = [];
+  const diagnostics: GenerationDiagnostic[] = [];
+  const templates = discoverTemplates(ROOT);
+  const sections = discoverSectionTemplates(ROOT);
+  const rel = (outputPath: string) => path.relative(options.outputRoot, outputPath).split(path.sep).join('/');
 
-let hasChanges = false;
-
-for (const tmplPath of findTemplates()) {
-  const { outputPath, content } = processTemplate(tmplPath);
-  const relOutput = path.relative(ROOT, outputPath);
-
-  if (DRY_RUN) {
-    const existing = fs.existsSync(outputPath) ? fs.readFileSync(outputPath, 'utf-8') : '';
-    if (existing !== content) {
-      console.log(`STALE: ${relOutput}`);
-      hasChanges = true;
-    } else {
-      console.log(`FRESH: ${relOutput}`);
+  function emit(outputPath: string, content: string, kind: GeneratedArtifact['kind'], host?: Host): void {
+    const relativePath = rel(outputPath);
+    artifacts.push({ relativePath, kind, ...(host ? { host } : {}) });
+    try {
+      if (settings.dryRun) {
+        let existing: string | undefined;
+        try {
+          existing = fs.readFileSync(outputPath, 'utf-8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          // Windows reports ENOENT for a child of a regular file. Distinguish
+          // that filesystem error from a missing artifact without writing.
+          let parent = path.dirname(outputPath);
+          while (true) {
+            try {
+              if (!fs.statSync(parent).isDirectory()) {
+                throw Object.assign(new Error(`ENOTDIR: output ancestor is not a directory: ${parent}`, { cause: error }), { code: 'ENOTDIR' });
+              }
+              break;
+            } catch (ancestorError) {
+              if ((ancestorError as NodeJS.ErrnoException).code !== 'ENOENT') throw ancestorError;
+              const next = path.dirname(parent);
+              if (next === parent) throw error;
+              parent = next;
+            }
+          }
+        }
+        if (existing !== content) {
+          diagnostics.push({ kind: 'stale', relativePath, host, message: `STALE: ${relativePath}` });
+          log(`STALE: ${relativePath}`);
+        } else {
+          log(`FRESH: ${relativePath}`);
+        }
+      } else {
+        mkdirpSync(path.dirname(outputPath));
+        try {
+          if (fs.lstatSync(outputPath).isSymbolicLink()) fs.unlinkSync(outputPath);
+        } catch { /* absent */ }
+        fs.writeFileSync(outputPath, content);
+        log(`GENERATED: ${relativePath}`);
+      }
+    } catch (error) {
+      throw Object.assign(new Error(`${relativePath}: ${(error as Error).message}`), { relativePath });
     }
-  } else {
-    fs.writeFileSync(outputPath, content);
-    console.log(`GENERATED: ${relOutput}`);
+  }
+
+  function failed(error: unknown, host?: Host): void {
+    const message = error instanceof Error ? error.message : String(error);
+    diagnostics.push({ kind: 'error', host, message, relativePath: (error as { relativePath?: string })?.relativePath });
+  }
+
+  for (const host of hosts) {
+    try {
+      const hostConfig = getHostConfig(host);
+      const tokenBudget: Array<{ skill: string; lines: number; tokens: number }> = [];
+      const renderedNames = new Set<string>();
+      for (const template of templates) {
+        const skillDir = path.dirname(template.tmpl);
+        if (!includesSkill(hostConfig, skillDir)) continue;
+        if (options.modules?.excluded.has(`skill:${skillDir === '.' ? 'gstack' : skillDir}`)) continue;
+        const result = processTemplate(path.join(ROOT, template.tmpl), host, options);
+        const relativePath = rel(result.outputPath);
+        if (result.symlinkLoop) {
+          diagnostics.push({ kind: 'skipped', relativePath, host, message: `SKIPPED (symlink loop): ${relativePath}` });
+          log(`SKIPPED (symlink loop): ${relativePath}`);
+          continue;
+        }
+        if (host !== 'claude') renderedNames.add(path.basename(path.dirname(result.outputPath)));
+        emit(result.outputPath, result.content, 'skill', host);
+        if (result.autoplanSibling) {
+          const siblingDir = path.basename(path.dirname(result.outputPath));
+          const baseSibling = usesLazySections(host, skillDir)
+            ? processTemplate(path.join(ROOT, template.tmpl), host, { ...options, forceInlineSections: true }).content
+            : result.content;
+          const siblingContent = skillDir === 'plan-eng-review'
+            ? baseSibling
+            : baseSibling.replaceAll(
+                `installed \`${siblingDir}\` SKILL.md directory`,
+                'installed `gstack-autoplan` SKILL.md directory',
+              );
+          emit(result.autoplanSibling, siblingContent, 'skill', host);
+        }
+        if (result.metadata) emit(result.metadata.outputPath, result.metadata.content, 'metadata', host);
+        if (result.preamble) emit(result.preamble.outputPath, result.preamble.content, 'preamble', host);
+        if (skillDir === 'qa') {
+          const report = fs.readFileSync(path.join(ROOT, 'qa', 'templates', 'functional-report-template.md'), 'utf-8');
+          emit(path.join(path.dirname(result.outputPath), 'templates', 'functional-report-template.md'),
+            (host === 'claude' ? '' : GENERATED_HEADER.replace('{{SOURCE}}', 'qa/templates/functional-report-template.md')) + report, 'asset', host);
+          if (host !== 'claude') {
+            const values = fs.readFileSync(path.join(ROOT, 'qa', 'references', 'worst-case-values.md'), 'utf-8');
+            emit(path.join(path.dirname(result.outputPath), 'references', 'worst-case-values.md'),
+              GENERATED_HEADER.replace('{{SOURCE}}', 'qa/references/worst-case-values.md') + values, 'asset', host);
+          }
+        }
+        if (skillDir === 'review' && host !== 'claude') {
+          const refsDir = path.join(ROOT, 'review', 'references');
+          if (fs.existsSync(refsDir)) {
+            for (const name of fs.readdirSync(refsDir).sort()) {
+              if (!name.endsWith('.md')) continue;
+              const body = fs.readFileSync(path.join(refsDir, name), 'utf-8');
+              let renderedRef = applyHostRewrites(body, hostConfig, options.installRoot);
+              if (host === 'gemini') renderedRef = rewriteGeminiReviewLocalRefs(renderedRef);
+              renderedRef = rewriteInstallRoot(renderedRef, hostConfig, options.installRoot);
+              emit(path.join(path.dirname(result.outputPath), 'references', name),
+                GENERATED_HEADER.replace('{{SOURCE}}', `review/references/${name}`) + renderedRef, 'asset', host);
+            }
+          }
+          if (host === 'gemini') {
+            for (const name of GEMINI_REVIEW_LOCAL_REFS) {
+              const srcPath = path.join(ROOT, 'review', name);
+              if (!fs.existsSync(srcPath)) continue;
+              const body = fs.readFileSync(srcPath, 'utf-8').replace(/\r\n/g, '\n');
+              const renderedRef = rewriteInstallRoot(rewriteGeminiReviewLocalRefs(applyHostRewrites(body, hostConfig, options.installRoot)), hostConfig, options.installRoot);
+              emit(path.join(path.dirname(result.outputPath), 'references', name),
+                GENERATED_HEADER.replace('{{SOURCE}}', `review/${name}`) + renderedRef, 'asset', host);
+            }
+          }
+        }
+        const assetsDir = path.join(ROOT, skillDir, 'assets');
+        if (host !== 'claude' && fs.existsSync(assetsDir)) {
+          for (const name of fs.readdirSync(assetsDir).sort()) {
+            if (!name.endsWith('.js')) throw new Error(`${skillDir}/assets/${name}: only .js assets have a generated banner form`);
+            const banner = GENERATED_HEADER.replace('{{SOURCE}}', `${skillDir}/assets/${name}`).replace(/^/gm, '// ').replace(/\/\/ $/, '');
+            emit(path.join(path.dirname(result.outputPath), 'assets', name), banner + fs.readFileSync(path.join(assetsDir, name), 'utf-8'), 'asset', host);
+          }
+        }
+        tokenBudget.push({ skill: relativePath, lines: result.content.split('\n').length, tokens: Math.round(result.content.length / 4) });
+        const bytes = Buffer.byteLength(result.content, 'utf8');
+        if (bytes > SKILL_BYTE_CEILING) {
+          // Setup renders per install (--install-root): an oversized skill must never leave a user with none.
+          const message = `${host}/${path.basename(path.dirname(result.outputPath))}/SKILL.md is ${bytes} bytes, over the ${SKILL_BYTE_CEILING.toLocaleString('en-US')}-byte limit. Fix: carve sections with usesLazySections() for this skill.`;
+          diagnostics.push({ kind: options.installRoot ? 'warning' : 'error', host, relativePath, message });
+        }
+      }
+
+      for (const section of sections) {
+        if (!includesSkill(hostConfig, section.skillDir) || !usesLazySections(host, section.skillDir)) continue;
+        if (excludesSection(options.modules, section.skillDir, section.tmpl)) continue;
+        const result = processSectionTemplate(path.join(ROOT, section.tmpl), section.skillDir, host, options);
+        emit(result.outputPath, result.content, 'section', host);
+        tokenBudget.push({ skill: rel(result.outputPath), lines: result.content.split('\n').length, tokens: Math.round(result.content.length / 4) });
+      }
+
+      // Claude owns these catalog-derived runtime assets. Use the same host
+      // inclusion rule and compare-or-write path as every other artifact.
+      if (host === 'claude' && includesSkill(hostConfig, 'review')) {
+        emit(path.join(options.outputRoot, 'review', 'design-checklist.md'),
+          generateDesignChecklistMd(), 'asset', host);
+        emit(path.join(options.outputRoot, DOM_DUMP_FILE), DOM_DUMP_SCRIPT + '\n', 'asset', host);
+      }
+      if (host === 'claude' && includesSkill(hostConfig, 'autoplan') && templates.some(t => t.tmpl === 'autoplan/SKILL.md.tmpl')) {
+        emit(path.join(options.outputRoot, AUTOPLAN_DRIVER_RELPATH), renderAutoplanDriver(options), 'asset', host);
+      }
+      if (host === 'claude' && includesSkill(hostConfig, 'ship') && templates.some(t => t.tmpl === 'ship/SKILL.md.tmpl')) {
+        emit(path.join(options.outputRoot, SHIP_DRIVER_RELPATH), renderShipDriver(options), 'asset', host);
+      }
+
+      if (host === 'claude' || renderedNames.has('gstack')) {
+        const refCtx: TemplateContext = {
+          skillName: 'gstack-shared-preamble',
+          tmplPath: 'SKILL.md.tmpl',
+          host,
+          paths: HOST_PATHS[host],
+          preambleTier: 3,
+          model: options.model ?? hostConfig.defaultModel,
+          explicitModel: options.model != null && !options.implicitModel,
+          explainLevel: options.explainLevel,
+          installRoot: options.installRoot,
+          planMode: options.planMode,
+          operationalLearnings: options.operationalLearnings,
+        };
+        let refContent = generateFullPreambleReference(refCtx);
+        if (host !== 'claude') refContent = applyHostRewrites(refContent, hostConfig, options.installRoot);
+        refContent = rewriteInstallRoot(insertRuntimePreludes(refContent, refCtx), hostConfig, options.installRoot);
+        const refOut = host === 'claude'
+          ? path.join(options.outputRoot, FULL_PREAMBLE_REFERENCE_PATH)
+          : path.join(options.outputRoot, hostConfig.hostSubdir, 'skills', 'gstack', FULL_PREAMBLE_REFERENCE_PATH);
+        emit(
+          refOut,
+          GENERATED_HEADER.replace('{{SOURCE}}', 'scripts/resolvers/preamble-hoist.ts') + refContent,
+          'asset',
+          host,
+        );
+      }
+      if (host === 'claude' && fs.existsSync(path.join(ROOT, 'packs', 'skill-packs.json'))) {
+        emit(
+          path.join(options.outputRoot, OPT_IN_MANIFEST_FILE),
+          renderOptInManifestJson(ROOT),
+          'asset',
+          host,
+        );
+      }
+      // Always bill canonical ROOT: --out-dir rewrites section paths to scratch
+      // roots, so the committed context-bill doc always describes the source tree.
+      // Skip per-user --install-root renders so ./setup does not write a stray doc.
+      if (host === 'claude' && !options.installRoot) {
+        emit(
+          path.join(options.outputRoot, CONTEXT_BILL_RELPATH),
+          generateContextBillDoc(ROOT),
+          'context-bill',
+          host,
+        );
+      }
+
+      if (host === 'openclaw') {
+        for (const variant of ['lite', 'full', 'plan'] as const) {
+          const fileName = `gstack-${variant}-CLAUDE.md`;
+          emit(path.join(options.outputRoot, 'openclaw', fileName),
+            fs.readFileSync(path.join(ROOT, 'openclaw', 'templates', fileName), 'utf-8'), 'openclaw', host);
+        }
+      }
+
+      // A failed render exits this try before pruning: its inventory is partial.
+      // Only remove generated directories owned by this host; sidecars and user
+      // skills survive. Dry runs never create, rewrite, or remove any directory.
+      if (!settings.dryRun && host !== 'claude') {
+        const skillsRoot = path.join(options.outputRoot, hostConfig.hostSubdir, 'skills');
+        let entries: fs.Dirent[] = [];
+        try {
+          entries = fs.readdirSync(skillsRoot, { withFileTypes: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        for (const entry of entries) {
+          if (entry.isSymbolicLink() || !entry.isDirectory() || !entry.name.startsWith('gstack-') || renderedNames.has(entry.name)) continue;
+          // Keep the old render usable until setup has migrated installed copies/links.
+          if (entry.name === 'gstack-claude' && process.env.GSTACK_DEFER_CLAUDE_RENAME_PRUNE === '1') continue;
+          let generated = false;
+          try {
+            generated = fs.readFileSync(path.join(skillsRoot, entry.name, 'SKILL.md'), 'utf-8').includes('<!-- AUTO-GENERATED from');
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+          if (!generated) {
+            log(`  kept ${host} skills/${entry.name}: not a gstack render (no generated banner)`);
+            continue;
+          }
+          fs.rmSync(path.join(skillsRoot, entry.name), { recursive: true, force: true });
+          log(`  pruned stale ${host} render: ${entry.name}`);
+          if (entry.name === 'gstack-claude') {
+            log('  /claude is now /claude-code. Run ./setup to migrate installed skill links; generation only updates render files.');
+          }
+        }
+      }
+
+      if (!settings.dryRun && tokenBudget.length > 0) {
+        tokenBudget.sort((a, b) => b.lines - a.lines);
+        log(`\nToken Budget (${host} host)`);
+        log('═'.repeat(60));
+        for (const item of tokenBudget) {
+          const name = item.skill.replace(/\/SKILL\.md$/, '').replace(`${hostConfig.hostSubdir}/skills/`, '');
+          log(`  ${name.padEnd(30)} ${String(item.lines).padStart(5)} lines  ~${String(item.tokens).padStart(6)} tokens`);
+        }
+        log('─'.repeat(60));
+        log(`  ${'TOTAL'.padEnd(30)} ${String(tokenBudget.reduce((sum, t) => sum + t.lines, 0)).padStart(5)} lines  ~${String(tokenBudget.reduce((sum, t) => sum + t.tokens, 0)).padStart(6)} tokens\n`);
+      }
+    } catch (error) {
+      failed(error, host);
+    }
+  }
+
+  // Shared artifacts are awaited in both modes. A failure must reach the CLI
+  // exit code, never disappear in a fire-and-forget auxiliary writer.
+  try {
+    const index = await generateLlmsTxt({ excludedSkills: excludedSkillDirs(options.modules) });
+    emit(path.join(options.outputRoot, 'gstack', 'llms.txt'), index.content, 'index');
+    for (const warning of index.warnings) diagnostics.push({ kind: 'warning', message: `[gen-llms-txt] ${warning}` });
+  } catch (error) {
+    failed(error);
+  }
+  try {
+    const digest = generateAgentsDigest();
+    emit(path.join(options.outputRoot, DIGEST_RELPATH), digest.content, 'digest');
+    if (!settings.dryRun) log(`[gen-agents-digest] ${DIGEST_RELPATH}: ${digest.bytes} bytes (budget ${DIGEST_BYTE_BUDGET})`);
+  } catch (error) {
+    failed(error);
+  }
+  try {
+    emit(path.join(options.outputRoot, DOCTOR_COMPONENTS_RELPATH), renderDoctorComponentsSh(), 'doctor-components');
+  } catch (error) {
+    failed(error);
+  }
+
+  return { exitCode: diagnostics.some(d => d.kind === 'error' || d.kind === 'stale') ? 1 : 0, artifacts, diagnostics };
+}
+
+/** Importing this module never executes generation or reads CLI/user settings.
+ * Async main is require()-compatible: only top-level await would break callers. */
+export async function main(args = process.argv.slice(2)): Promise<number> {
+  try {
+    const settings = parseGenerationArgs(args);
+    const result = await runGeneration({ ...settings, log: console.log });
+    for (const diagnostic of result.diagnostics) {
+      if (diagnostic.kind === 'error') console.error(`ERROR${diagnostic.host ? ` (${diagnostic.host})` : ''}: ${diagnostic.message}`);
+      if (diagnostic.kind === 'warning') console.error(diagnostic.message);
+    }
+    if (result.diagnostics.some(d => d.kind === 'stale')) {
+      console.error(`\nGenerated files are stale. Run: bun run gen:skill-docs --host ${settings.host ?? 'claude'}`);
+    }
+    if (!settings.dryRun) {
+      try {
+        const config = fs.readFileSync(path.join(resolveStateRoot(), 'config.yaml'), 'utf-8');
+        if (/^skill_prefix:\s*true/m.test(config)) {
+          console.log('\nNote: skill_prefix is true. Run gstack-relink to re-apply name: patches (it patches both the install and any active gbrain render).');
+        }
+      } catch { /* optional local install note */ }
+    }
+    return result.exitCode;
+  } catch (error) {
+    if (error instanceof ModuleError) {
+      console.error(`${error.code}: ${error.message}`);
+      return 2;
+    }
+    console.error(`ERROR: ${(error as Error).message}`);
+    return 1;
   }
 }
 
-if (DRY_RUN && hasChanges) {
-  console.error('\nGenerated SKILL.md files are stale. Run: bun run gen:skill-docs');
-  process.exit(1);
+if (import.meta.main) {
+  void main().then(code => { process.exitCode = code; });
 }
